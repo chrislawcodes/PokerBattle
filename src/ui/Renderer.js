@@ -111,10 +111,15 @@ export class Renderer {
   }
 
   /* ========================================================================
-     TITLE SCREEN
+     TITLE SCREEN (Solo vs Bot & 2P Live Race via PeerJS)
      ======================================================================== */
   _renderTitle(state) {
     const speeds = Object.values(BOT_SPEED_PROFILES);
+    const isP2P = state.mode === 'p2p';
+    const p2p = state.p2p || { status: 'idle', detail: '', roomCode: state.seed };
+    const inLobby =
+      isP2P && ['opening', 'waiting', 'connecting', 'error', 'disconnected'].includes(p2p.status);
+
     return `
       <section class="title-screen" aria-label="Start Screen">
         <div class="title-hero">
@@ -126,88 +131,207 @@ export class Renderer {
           </div>
           <h1>POKER<span class="title-accent">BATTLE</span></h1>
           <p class="title-subtitle">
-            Fast-paced 2-player Balatro race. First to conquer Ante ${MAX_ANTE} wins — fail any Blind and it's sudden death.
+            2-player Balatro race to Ante ${MAX_ANTE}. Fail any Blind and it's sudden death.
           </p>
         </div>
 
         <div class="title-card">
-          <div>
-            <div class="field-label">
-              <span>Shared 6-Char Seed</span>
-              <span>Identical Deck &amp; Shop</span>
-            </div>
-            <div class="seed-row">
-              <input
-                id="seed-input"
-                class="seed-input"
-                type="text"
-                maxlength="6"
-                value="${escapeHtml(state.seed)}"
-                autocomplete="off"
-                spellcheck="false"
-                aria-label="Game Seed"
-              />
-              <button
-                id="btn-random-seed"
-                class="btn btn-ghost seed-btn"
-                data-action="random-seed"
-                aria-label="Randomize Seed"
-              >🎲</button>
-            </div>
+          <div class="mode-tabs" role="tablist" aria-label="Game Mode">
+            <button
+              id="mode-bot"
+              class="mode-tab ${!isP2P ? 'is-active' : ''}"
+              data-action="set-mode"
+              data-mode="bot"
+              role="tab"
+              aria-selected="${!isP2P}"
+            >🤖 Solo vs Bot</button>
+            <button
+              id="mode-p2p"
+              class="mode-tab ${isP2P ? 'is-active' : ''}"
+              data-action="set-mode"
+              data-mode="p2p"
+              role="tab"
+              aria-selected="${isP2P}"
+            >⚡ 2P Live Race</button>
           </div>
 
-          <div>
-            <div class="field-label">
-              <span>Rival Bot Speed</span>
-              <span>Phase 1 Simulator</span>
+          ${
+            !isP2P
+              ? `
+            <div>
+              <div class="field-label">
+                <span>Shared 6-Char Seed</span>
+                <span>Identical Deck &amp; Shop</span>
+              </div>
+              <div class="seed-row">
+                <input
+                  id="seed-input"
+                  class="seed-input"
+                  type="text"
+                  maxlength="6"
+                  value="${escapeHtml(state.seed)}"
+                  autocomplete="off"
+                  spellcheck="false"
+                  aria-label="Game Seed"
+                />
+                <button
+                  id="btn-random-seed"
+                  class="btn btn-ghost seed-btn"
+                  data-action="random-seed"
+                  aria-label="Randomize Seed"
+                >🎲</button>
+              </div>
             </div>
-            <div class="speed-grid" role="radiogroup" aria-label="Bot Speed">
-              ${speeds
-                .map(
-                  (p) => `
-                  <button
-                    id="speed-${p.id}"
-                    class="speed-option ${state.botSpeed === p.id ? 'is-active' : ''}"
-                    data-action="set-speed"
-                    data-speed="${p.id}"
-                    aria-pressed="${state.botSpeed === p.id}"
-                  >
-                    <span class="speed-name">${escapeHtml(p.label)}</span>
-                    <span class="speed-sub">${p.id === 'chill' ? 'Relaxed' : p.id === 'normal' ? 'Balanced' : 'Pressure'}</span>
-                  </button>
-                `
-                )
-                .join('')}
-            </div>
-          </div>
 
-          <div class="rules-mini">
-            <div class="rule-chip">
-              <strong>Card Send (1 of 10)</strong>
-              Thin 1 card after every Blind &amp; stuff it in Rival's deck.
+            <div>
+              <div class="field-label">
+                <span>Rival Bot Speed</span>
+                <span>Simulated Opponent</span>
+              </div>
+              <div class="speed-grid" role="radiogroup" aria-label="Bot Speed">
+                ${speeds
+                  .map(
+                    (p) => `
+                    <button
+                      id="speed-${p.id}"
+                      class="speed-option ${state.botSpeed === p.id ? 'is-active' : ''}"
+                      data-action="set-speed"
+                      data-speed="${p.id}"
+                      aria-pressed="${state.botSpeed === p.id}"
+                    >
+                      <span class="speed-name">${escapeHtml(p.label)}</span>
+                      <span class="speed-sub">${p.id === 'chill' ? 'Relaxed' : p.id === 'normal' ? 'Balanced' : 'Pressure'}</span>
+                    </button>
+                  `
+                  )
+                  .join('')}
+              </div>
             </div>
-            <div class="rule-chip">
-              <strong>Tiered Curse Packs</strong>
-              Send Blindfold, Tax, Jammed Slot &amp; more from the Shop.
+
+            <div class="rules-mini">
+              <div class="rule-chip">
+                <strong>Card Send (1 of 10)</strong>
+                Thin 1 card after a Blind &amp; stuff it in Rival's deck.
+              </div>
+              <div class="rule-chip">
+                <strong>Curse Packs</strong>
+                Send Blindfold, Tax, Jammed Slot &amp; more.
+              </div>
+              <div class="rule-chip">
+                <strong>+$3 Speed Bonus</strong>
+                First player to enter each Ante pockets $3.
+              </div>
+              <div class="rule-chip">
+                <strong>Catch-Up Shield</strong>
+                1 Ante behind pauses incoming Rival cards.
+              </div>
             </div>
-            <div class="rule-chip">
-              <strong>+$3 Speed Bonus</strong>
-              First player to enter each new Ante pockets $3.
+          `
+              : inLobby
+                ? `
+            <div class="p2p-lobby-box ${p2p.status === 'error' ? 'is-error' : ''}">
+              <div class="field-label" style="margin:0; width:100%; justify-content:center;">
+                <span>${p2p.role === 'host' ? 'Share Room Code With Rival' : 'Joining Room'}</span>
+              </div>
+              <div class="p2p-room-code">${escapeHtml(p2p.roomCode || state.seed)}</div>
+              <div class="p2p-status-pill ${p2p.status === 'error' ? 'is-error' : ''}">
+                ${p2p.status === 'error' ? '⚠️ Connection Blocked' : p2p.status === 'waiting' ? '📡 Waiting for Rival...' : '🔄 Connecting P2P...'}
+              </div>
+              <p class="p2p-detail-text">${escapeHtml(p2p.detail)}</p>
+              ${
+                p2p.role === 'host' && p2p.status !== 'error'
+                  ? `<button id="btn-copy-invite" class="btn btn-emerald btn-phase" style="width:100%;" data-action="copy-invite">
+                      ${this._copiedInvite ? '✓ Invite Link Copied!' : '📋 Share / Copy Invite Link'}
+                    </button>`
+                  : ''
+              }
             </div>
-            <div class="rule-chip">
-              <strong>Catch-Up Shield</strong>
-              1 full Ante behind pauses incoming Rival cards.
+            <div class="p2p-btn-row">
+              <button id="btn-cancel-lobby" class="btn btn-ghost btn-shop-foot" data-action="cancel-p2p">
+                Back
+              </button>
+              ${
+                p2p.status === 'error'
+                  ? `<button id="btn-retry-p2p" class="btn btn-gold btn-shop-foot" data-action="${p2p.role === 'host' ? 'host-p2p' : 'join-p2p'}">
+                      Retry
+                    </button>`
+                  : `<button id="btn-copy-code" class="btn btn-ghost btn-shop-foot" data-action="copy-invite">
+                      Copy Link
+                    </button>`
+              }
             </div>
-          </div>
+          `
+                : `
+            ${
+              p2p.isInviteLink
+                ? `<div class="p2p-invite-note">Invite link detected! Tap <strong>Join Room</strong> below to start.</div>`
+                : ''
+            }
+            <div>
+              <div class="field-label">
+                <span>6-Char Room Code (Shared Seed)</span>
+                <span>No Login Needed</span>
+              </div>
+              <div class="seed-row">
+                <input
+                  id="seed-input"
+                  class="seed-input"
+                  type="text"
+                  maxlength="6"
+                  value="${escapeHtml(state.seed)}"
+                  autocomplete="off"
+                  spellcheck="false"
+                  aria-label="Room Code"
+                />
+                <button
+                  id="btn-random-seed"
+                  class="btn btn-ghost seed-btn"
+                  data-action="random-seed"
+                  aria-label="Randomize Room Code"
+                >🎲</button>
+              </div>
+            </div>
+
+            <div class="p2p-btn-row">
+              <button id="btn-host-room" class="btn ${p2p.isInviteLink ? 'btn-ghost' : 'btn-gold'} btn-phase" data-action="host-p2p">
+                Host Room
+              </button>
+              <button id="btn-join-room" class="btn ${p2p.isInviteLink ? 'btn-emerald' : 'btn-play'} btn-phase" data-action="join-p2p">
+                Join Room
+              </button>
+            </div>
+
+            <div class="rules-mini">
+              <div class="rule-chip">
+                <strong>Direct PeerJS P2P</strong>
+                Host shares a link; Guest taps to race live on the same seed.
+              </div>
+              <div class="rule-chip">
+                <strong>Cellular Diagnostics</strong>
+                Tap the live ping badge in-game to inspect Wi-Fi/Cell NAT path.
+              </div>
+            </div>
+          `
+          }
         </div>
 
         <div class="title-cta-wrap">
-          <button id="btn-start-race" class="btn btn-gold btn-start" data-action="start-match">
-            Deal &amp; Start Race
-          </button>
-          <div class="title-footer-note">
-            Seed URL supported (?seed=${escapeHtml(state.seed)}) · Zero-scroll mobile layout
-          </div>
+          ${
+            !isP2P
+              ? `
+            <button id="btn-start-race" class="btn btn-gold btn-start" data-action="start-match">
+              Deal &amp; Start Race
+            </button>
+            <div class="title-footer-note">
+              Seed URL (?seed=${escapeHtml(state.seed)}) · Zero-scroll mobile layout
+            </div>
+          `
+              : `
+            <div class="title-footer-note">
+              Invite URL: ?room=${escapeHtml(state.seed)} · Direct WebRTC P2P (zero server)
+            </div>
+          `
+          }
         </div>
       </section>
     `;
@@ -224,16 +348,29 @@ export class Renderer {
       r.phase === 'shop'
         ? 'IN SHOP'
         : `${r.score.toLocaleString()}/${r.target.toLocaleString()}`;
+    const isP2P = state.mode === 'p2p';
+    const p2pOk = state.p2p?.status === 'connected';
+    const pingTxt =
+      p2pOk && state.p2p?.pingMs != null
+        ? `${state.p2p.pingMs}ms`
+        : p2pOk
+          ? 'P2P'
+          : 'OFF';
 
     return `
       <header class="rival-bar" aria-label="Rival Progress Tracker">
         <div class="rival-top-row">
           <div class="rival-identity">
-            <span class="rival-tag">RIVAL</span>
+            <span class="rival-tag">${isP2P ? 'LIVE' : 'RIVAL'}</span>
             <span class="rival-pos">ANTE ${r.ante}/${MAX_ANTE} · ${escapeHtml(r.blindName)}</span>
             <span class="rival-pos-sub">🃏${r.deckSize}</span>
           </div>
           <div class="rival-badges">
+            ${
+              isP2P
+                ? `<button id="btn-p2p-diag" class="mini-pill ${p2pOk ? 'is-p2p-ok' : 'is-p2p-bad'}" data-action="open-net" aria-label="Connection Diagnostics">${p2pOk ? '🟢' : '🔴'} ${pingTxt}</button>`
+                : ''
+            }
             ${
               state.catchupActive
                 ? `<button id="btn-catchup-info" class="mini-pill is-shield" data-action="open-curses">🛡️ ${state.pausedIncomingCards.length > 0 ? state.pausedIncomingCards.length : 'SHIELD'}</button>`
@@ -795,10 +932,14 @@ export class Renderer {
 
         <div class="title-cta-wrap">
           <button id="btn-rematch" class="btn btn-gold btn-start" data-action="rematch">
-            Rematch (Same Seed: ${escapeHtml(state.seed)})
+            ${
+              state.mode === 'p2p'
+                ? 'Live Rematch (New Seed)'
+                : `Rematch (Same Seed: ${escapeHtml(state.seed)})`
+            }
           </button>
           <button id="btn-new-seed" class="btn btn-ghost btn-phase" data-action="back-title">
-            New Seed / Change Bot Speed
+            ${state.mode === 'p2p' ? 'Leave Room & Back to Start' : 'New Seed / Change Mode'}
           </button>
         </div>
       </section>
@@ -1096,6 +1237,43 @@ export class Renderer {
       return;
     }
 
+    if (this.uiModal.type === 'net') {
+      const p2p = state.p2p || {};
+      const iceDesc =
+        p2p.iceType === 'host'
+          ? 'Local LAN / Same Wi-Fi (Direct)'
+          : p2p.iceType === 'srflx' || p2p.iceType === 'prflx'
+            ? 'Direct Cellular / Internet P2P (STUN punched through!)'
+            : p2p.iceType === 'relay'
+              ? 'Relayed (TURN)'
+              : 'Negotiating / Browser Hidden';
+
+      this.modalRoot.innerHTML = `
+        <div class="sheet-backdrop" data-action="close-modal">
+          <div class="sheet-card" data-stop-prop="1" role="dialog" aria-label="P2P Connection Diagnostics">
+            <div class="sheet-head">
+              <h3 class="sheet-title">📡 P2P Cellular Diagnostics</h3>
+              <button class="sheet-close" data-action="close-modal" aria-label="Close">✕</button>
+            </div>
+            <div class="rules-mini">
+              <div class="rule-chip"><strong>Status</strong>${p2p.status === 'connected' ? '🟢 Connected' : '🔴 ' + escapeHtml(p2p.status || 'Offline')}</div>
+              <div class="rule-chip"><strong>Latency (RTT)</strong>${p2p.pingMs != null ? `${p2p.pingMs} ms` : 'Measuring...'}</div>
+              <div class="rule-chip"><strong>Room Code</strong>${escapeHtml(p2p.roomCode || state.seed)}</div>
+              <div class="rule-chip"><strong>Role</strong>${escapeHtml((p2p.role || 'peer').toUpperCase())}</div>
+            </div>
+            <div class="rule-chip">
+              <strong>WebRTC ICE Path</strong>
+              ${escapeHtml(iceDesc)}
+            </div>
+            <button class="btn btn-ghost btn-shop-foot" data-action="close-modal">
+              Done
+            </button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
     if (this.uiModal.type === 'menu') {
       this.modalRoot.innerHTML = `
         <div class="sheet-backdrop" data-action="close-modal">
@@ -1104,9 +1282,15 @@ export class Renderer {
               <h3 class="sheet-title">Race Menu · Seed ${escapeHtml(state.seed)}</h3>
               <button class="sheet-close" data-action="close-modal" aria-label="Close">✕</button>
             </div>
-            <button class="btn btn-gold btn-shop-foot" data-action="rematch">
-              Restart Same Seed
-            </button>
+            ${
+              state.mode === 'p2p'
+                ? `<button class="btn btn-play btn-shop-foot" data-action="open-net">
+                    📡 P2P Cellular Diagnostics
+                  </button>`
+                : `<button class="btn btn-gold btn-shop-foot" data-action="rematch">
+                    Restart Same Seed
+                  </button>`
+            }
             <button class="btn btn-discard btn-shop-foot" data-action="back-title">
               Quit to Start Screen
             </button>
@@ -1116,6 +1300,45 @@ export class Renderer {
           </div>
         </div>
       `;
+    }
+  }
+
+  _buildInviteUrl(code) {
+    const clean = String(code || this.ctrl.state.seed || '').toUpperCase();
+    const base = `${window.location.origin}${window.location.pathname}`;
+    return `${base}?room=${encodeURIComponent(clean)}`;
+  }
+
+  async _shareOrCopyInvite() {
+    const code = this.ctrl.state.p2p?.roomCode || this.ctrl.state.seed;
+    const url = this._buildInviteUrl(code);
+    try {
+      if (navigator.share) {
+        await navigator.share({
+          title: 'PokerBattle 2P Race',
+          text: `Race me in PokerBattle! Room ${code}`,
+          url,
+        });
+        return;
+      }
+    } catch {
+      // User cancelled share sheet or unsupported; fall back to clipboard
+    }
+
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+      }
+      this._copiedInvite = true;
+      this.render(this.ctrl.state);
+      setTimeout(() => {
+        this._copiedInvite = false;
+        if (this.ctrl.state.screen === 'TITLE') {
+          this.render(this.ctrl.state);
+        }
+      }, 2200);
+    } catch {
+      // Ignore clipboard permission errors
     }
   }
 
@@ -1135,6 +1358,10 @@ export class Renderer {
       const action = target.dataset.action;
 
       switch (action) {
+        case 'set-mode':
+          this._copiedInvite = false;
+          this.ctrl.setMode(target.dataset.mode);
+          break;
         case 'random-seed':
           this.ctrl.randomizeSeed();
           break;
@@ -1147,6 +1374,26 @@ export class Renderer {
           this.ctrl.startMatch(seedVal, this.ctrl.state.botSpeed);
           break;
         }
+        case 'host-p2p': {
+          const inp = this.gameRoot.querySelector('#seed-input');
+          const codeVal = inp ? inp.value : this.ctrl.state.seed;
+          this._copiedInvite = false;
+          this.ctrl.hostP2PRoom(codeVal);
+          break;
+        }
+        case 'join-p2p': {
+          const inp = this.gameRoot.querySelector('#seed-input');
+          const codeVal = inp ? inp.value : this.ctrl.state.seed;
+          this.ctrl.joinP2PRoom(codeVal);
+          break;
+        }
+        case 'cancel-p2p':
+          this._copiedInvite = false;
+          this.ctrl.cancelP2PLobby();
+          break;
+        case 'copy-invite':
+          this._shareOrCopyInvite();
+          break;
         case 'toggle-card':
           this.ctrl.toggleCardSelect(target.dataset.cardId);
           break;
@@ -1214,6 +1461,10 @@ export class Renderer {
           this.uiModal = { type: 'curses' };
           this._renderModal(this.ctrl.state);
           break;
+        case 'open-net':
+          this.uiModal = { type: 'net' };
+          this._renderModal(this.ctrl.state);
+          break;
         case 'open-deck':
           this.uiModal = { type: 'deck' };
           this._renderModal(this.ctrl.state);
@@ -1234,7 +1485,7 @@ export class Renderer {
           break;
         case 'rematch':
           this.uiModal = null;
-          this.ctrl.startMatch(this.ctrl.state.seed, this.ctrl.state.botSpeed);
+          this.ctrl.requestRematch();
           break;
         case 'back-title':
           this.uiModal = null;
@@ -1254,6 +1505,7 @@ export class Renderer {
         const cleaned = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
         e.target.value = cleaned;
         this.ctrl.state.seed = cleaned;
+        if (this.ctrl.state.p2p) this.ctrl.state.p2p.roomCode = cleaned;
       }
     });
   }

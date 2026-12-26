@@ -60,11 +60,13 @@ export const STARTING_CASH = 4;
 export const SHOP_REROLL_COST = 5;
 
 export class GameController {
-  constructor(transport) {
+  constructor(transport, peerTransport = null) {
+    this.botTransport = transport;
+    this.peerTransport = peerTransport;
     this.transport = transport;
     this._listeners = new Set();
     this._unsubs = [];
-    this.state = this._createTitleState(generateSeed(), 'normal');
+    this.state = this._createTitleState(generateSeed(), 'normal', 'bot');
     this._bindTransport();
   }
 
@@ -79,11 +81,20 @@ export class GameController {
     }
   }
 
-  _createTitleState(seed, botSpeed) {
+  _createTitleState(seed, botSpeed, mode = 'bot', p2p = null) {
     return {
       screen: 'TITLE', // 'TITLE' | 'PLAYING' | 'CARD_SEND' | 'SHOP' | 'GAME_OVER'
+      mode, // 'bot' | 'p2p'
       seed,
       botSpeed,
+      p2p: p2p || {
+        status: 'idle', // 'idle' | 'opening' | 'waiting' | 'connecting' | 'connected' | 'error' | 'disconnected'
+        detail: '',
+        role: null,
+        roomCode: seed,
+        pingMs: null,
+        iceType: 'unknown',
+      },
       ante: 1,
       blindIndex: 0,
       overallIndex: 0,
@@ -206,9 +217,50 @@ export class GameController {
     this._unsubs.push(
       this.transport.on('rival:finished', ({ won, reason }) => {
         if (this.state.screen === 'GAME_OVER' || this.state.screen === 'TITLE') return;
-        this._endGame(!won, reason);
+        this._endGame(!won, reason, true);
       })
     );
+
+    this._unsubs.push(
+      this.transport.on('net:status', (netInfo) => {
+        const prevStatus = this.state.p2p?.status;
+        this.state.p2p = { ...this.state.p2p, ...netInfo };
+        // On live tabletop, ping/ICE ticks only need to patch the top bar
+        const minorTick =
+          this.state.screen !== 'TITLE' &&
+          this.state.screen !== 'GAME_OVER' &&
+          prevStatus === netInfo.status;
+        this._notify({ rivalOnly: minorTick });
+      })
+    );
+
+    this._unsubs.push(
+      this.transport.on('net:match_start', ({ seed }) => {
+        this._beginLiveP2PMatch(seed);
+      })
+    );
+
+    this._unsubs.push(
+      this.transport.on('net:rematch', ({ seed }) => {
+        this._beginLiveP2PMatch(seed);
+      })
+    );
+
+    this._unsubs.push(
+      this.transport.on('net:peer_left', ({ reason }) => {
+        if (this.state.screen !== 'TITLE' && this.state.screen !== 'GAME_OVER') {
+          this._pushAlert('rival', reason || 'Rival disconnected.');
+          this._notify();
+        }
+      })
+    );
+  }
+
+  _useTransport(nextTransport) {
+    if (this.transport === nextTransport) return;
+    this.transport.stop();
+    this.transport = nextTransport;
+    this._bindTransport();
   }
 
   _pushAlert(kind, text) {
@@ -246,33 +298,114 @@ export class GameController {
     }
   }
 
+  setMode(mode) {
+    const nextMode = mode === 'p2p' ? 'p2p' : 'bot';
+    if (this.state.mode === nextMode) return;
+    if (this.peerTransport) this.peerTransport.stop();
+    this.state.mode = nextMode;
+    this.state.p2p = {
+      status: 'idle',
+      detail: '',
+      role: null,
+      roomCode: this.state.seed,
+      pingMs: null,
+      iceType: 'unknown',
+    };
+    this._notify();
+  }
+
   setBotSpeed(speed) {
     this.state.botSpeed = speed;
     this._notify();
   }
 
   setSeed(rawSeed) {
-    this.state.seed = String(rawSeed || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+    const cleaned = String(rawSeed || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+    this.state.seed = cleaned;
+    if (this.state.p2p) this.state.p2p.roomCode = cleaned;
     this._notify();
   }
 
   randomizeSeed() {
     this.state.seed = generateSeed();
+    if (this.state.p2p) this.state.p2p.roomCode = this.state.seed;
+    this._notify();
+  }
+
+  hostP2PRoom(rawCode) {
+    if (!this.peerTransport) return;
+    const code = normalizeSeed(rawCode ?? this.state.seed);
+    this.state.mode = 'p2p';
+    this.state.seed = code;
+    this._useTransport(this.peerTransport);
+    this.peerTransport.hostRoom(code);
+    this._notify();
+  }
+
+  joinP2PRoom(rawCode) {
+    if (!this.peerTransport) return;
+    const code = normalizeSeed(rawCode ?? this.state.seed);
+    this.state.mode = 'p2p';
+    this.state.seed = code;
+    this._useTransport(this.peerTransport);
+    this.peerTransport.joinRoom(code);
+    this._notify();
+  }
+
+  cancelP2PLobby() {
+    if (this.peerTransport) {
+      this.peerTransport.stop();
+    }
+    this.state.p2p = {
+      status: 'idle',
+      detail: '',
+      role: null,
+      roomCode: this.state.seed,
+      pingMs: null,
+      iceType: 'unknown',
+    };
     this._notify();
   }
 
   returnToTitle() {
     this.transport.stop();
-    this.state = this._createTitleState(this.state.seed || generateSeed(), this.state.botSpeed);
+    if (this.peerTransport) this.peerTransport.stop();
+    this._useTransport(this.botTransport);
+    this.state = this._createTitleState(
+      this.state.seed || generateSeed(),
+      this.state.botSpeed,
+      this.state.mode
+    );
     this._notify();
+  }
+
+  _beginLiveP2PMatch(seed) {
+    const normalized = normalizeSeed(seed);
+    const liveP2P = { ...this.state.p2p };
+    this.state = this._createTitleState(normalized, this.state.botSpeed, 'p2p', liveP2P);
+    this.state.deck = createStandardDeck();
+    this.state.stats.startedAt = Date.now();
+    this._startBlind(1, 0, false);
+    this._notify();
+  }
+
+  requestRematch() {
+    if (this.state.mode === 'p2p' && this.peerTransport && this.peerTransport.isConnected()) {
+      const nextSeed = generateSeed();
+      this.peerTransport.sendRematch(nextSeed);
+      this._beginLiveP2PMatch(nextSeed);
+      return;
+    }
+    this.startMatch(this.state.seed, this.state.botSpeed);
   }
 
   startMatch(customSeed, customSpeed) {
     const seed = normalizeSeed(customSeed ?? this.state.seed);
     const botSpeed = customSpeed ?? this.state.botSpeed;
+    this._useTransport(this.botTransport);
     this.transport.stop();
 
-    this.state = this._createTitleState(seed, botSpeed);
+    this.state = this._createTitleState(seed, botSpeed, 'bot');
     this.state.deck = createStandardDeck();
     this.state.stats.startedAt = Date.now();
 
@@ -391,8 +524,16 @@ export class GameController {
       ante: this.state.ante,
       blindIndex: this.state.blindIndex,
       overallIndex: this.state.overallIndex,
+      blindName: this.state.blindShortName,
       score: this.state.currentScore,
       target: this.state.targetScore,
+      phase:
+        this.state.screen === 'SHOP' || this.state.screen === 'CARD_SEND'
+          ? 'shop'
+          : 'blind',
+      deckSize: this.state.deck.length,
+      activeCurses: this.state.activeCurses,
+      queuedCurses: this.state.queuedCurses,
     });
   }
 
@@ -646,6 +787,7 @@ export class GameController {
     this.state.cursePicker = null;
     this.state.cardUpgradePicker = null;
     this.state.shop = this._rollShopInventory(0);
+    this._sendProgressToRival();
     this._notify();
   }
 
@@ -889,9 +1031,13 @@ export class GameController {
     this._notify();
   }
 
-  _endGame(playerWon, reason) {
-    this.transport.notifyPlayerFinished({ won: playerWon, reason });
-    this.transport.stop();
+  _endGame(playerWon, reason, fromRival = false) {
+    if (!fromRival) {
+      this.transport.notifyPlayerFinished({ won: playerWon, reason });
+    }
+    if (this.state.mode !== 'p2p') {
+      this.transport.stop();
+    }
     this.state.screen = 'GAME_OVER';
     this.state.stats.endedAt = Date.now();
     this.state.gameOver = {

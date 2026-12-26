@@ -1,35 +1,35 @@
-# PokerBattle — 2-Player Balatro Race (Phase 1 Prototype)
+# PokerBattle — 2-Player Balatro Race
 
-A mobile-first, portrait-mode (`390×844`, zero-scroll) Balatro-inspired 2-player continuous race.
+A mobile-first, portrait-mode (`390×844`, zero-scroll) Balatro-inspired 2-player continuous race with **Solo vs Bot** and **Live 2P PeerJS WebRTC** multiplayer—hosted 100% statically on GitHub Pages with no login page.
 
-## Run Locally
+**Live on GitHub Pages:** https://chrislawcodes.github.io/PokerBattle/
 
-Because PokerBattle uses vanilla HTML, CSS, and native ES Modules with zero build steps, serve it with any static server:
+## How to Play Live 2P (Wi-Fi or Cellular Test)
+
+1. Open the GitHub Pages URL on Phone A and switch to the **⚡ 2P Live Race** tab.
+2. Tap **Host Room** — a 6-character Room Code (also the shared game seed) is created.
+3. Tap **Share / Copy Invite Link** and text it to Phone B (`?room=XXXXXX`).
+4. Phone B taps the link and taps **Join Room** — both phones start on the exact same deck & shop seed immediately.
+5. During the match, tap the live ping badge (e.g. `🟢 48ms`) in the top bar to open **P2P Cellular Diagnostics** (shows RTT latency and whether WebRTC punched through directly via STUN on cellular or LAN).
+
+## Run Locally & Test
 
 ```bash
-npx -y serve .
-# or
+# Serve locally (zero build step)
 python3 -m http.server 8080
-```
 
-Then open in a mobile viewport (`390×844`). You can also pass a shared seed via URL: `?seed=K7M9QX`.
-
-## Run Unit Tests
-
-```bash
+# Run unit + 2P PeerJS integration tests
 node --test tests/engine.test.mjs
+
+# Run headless auto-playtest balance simulator
+node scripts/playtest.mjs 50 normal
 ```
 
-## Deploy to GitHub Pages
+## Architecture
 
-1. Push this repository to GitHub (`main` branch).
-2. Go to **Settings → Pages → Build and deployment → Source: Deploy from a branch (`main` / root)**.
-3. GitHub serves `index.html` directly at `https://<username>.github.io/PokerBattle/`.
-
-## Architecture (Ready for Phase 2 Live Multiplayer)
-
-- `src/engine/` — Pure deterministic game rules (`rng.js`, `cards.js`, `poker.js`, `jokers.js`, `curses.js`, `blinds.js`).
-- `src/game/GameController.js` — Central state machine managing Blinds, Card Send (1 of 10), Shop, Tiered Curse Packs, Speed Bonus, and Catch-up Guardrail.
-- `src/net/RivalTransport.js` — Clean opponent transport contract (`rival:state`, `rival:card`, `rival:curse`, `rival:ante`, `rival:finished`).
-- `src/net/BotRivalTransport.js` — Phase 1 simulated Rival Bot (`Chill` / `Normal` / `Fast`). Swap this single class in `src/main.js` for a WebRTC / WebSocket transport in Phase 2 without changing `GameController` or `Renderer`.
+- `src/engine/` — Pure deterministic rules (`rng.js`, `cards.js`, `poker.js`, `jokers.js`, `curses.js`, `blinds.js`).
+- `src/game/GameController.js` — Central state machine managing Blinds, Card Send (1 of 10), Shop, Tiered Curse Packs, Speed Bonus, Catch-up Guardrail, and transport switching.
+- `src/net/RivalTransport.js` — Transport interface shared by both Solo Bot and Live P2P.
+- `src/net/BotRivalTransport.js` — Simulated Rival Bot (`Chill` / `Normal` / `Fast`).
+- `src/net/PeerRivalTransport.js` — Zero-backend PeerJS WebRTC transport with public STUN servers, RTT ping heartbeat, ICE candidate diagnostics, and cellular NAT timeout detection.
 - `src/ui/Renderer.js` — Tap-only portrait UI (`390×844`, zero hover dependencies, zero page scroll).

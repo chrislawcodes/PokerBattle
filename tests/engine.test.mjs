@@ -29,6 +29,7 @@ import {
 } from '../src/engine/blinds.js';
 import { RivalTransport } from '../src/net/RivalTransport.js';
 import { BotRivalTransport } from '../src/net/BotRivalTransport.js';
+import { PeerRivalTransport } from '../src/net/PeerRivalTransport.js';
 import { GameController } from '../src/game/GameController.js';
 
 test('Shared 6-char seed yields identical deck shuffle & shop rolls', () => {
@@ -291,4 +292,155 @@ test('Full lifecycle with real BotRivalTransport: Play -> Blind Clear -> Card Se
     bot.stop();
   }
 });
+
+test('Phase 2 PeerRivalTransport: 2-player Host & Guest live handshake, progress, Card Send, Curse, Speed Bonus, Sudden Death & Rematch', () => {
+  // Minimal in-memory PeerJS mock connecting two PeerRivalTransport instances
+  const registry = new Map();
+  class MockConn {
+    constructor(peerRef) {
+      this._listeners = new Map();
+      this._other = null;
+      this.open = false;
+      this._peerRef = peerRef;
+    }
+    on(ev, fn) {
+      if (!this._listeners.has(ev)) this._listeners.set(ev, []);
+      this._listeners.get(ev).push(fn);
+    }
+    _emit(ev, data) {
+      for (const fn of this._listeners.get(ev) || []) fn(data);
+    }
+    send(payload) {
+      if (!this.open || !this._other) return;
+      this._other._emit('data', structuredClone(payload));
+    }
+    close() {
+      this.open = false;
+    }
+  }
+  class MockPeer {
+    constructor(id) {
+      this.id = id || `guest_${Math.random().toString(36).slice(2, 6)}`;
+      this._listeners = new Map();
+      registry.set(this.id, this);
+      queueMicrotask(() => this._emit('open', this.id));
+    }
+    on(ev, fn) {
+      if (!this._listeners.has(ev)) this._listeners.set(ev, []);
+      this._listeners.get(ev).push(fn);
+    }
+    _emit(ev, data) {
+      for (const fn of this._listeners.get(ev) || []) fn(data);
+    }
+    connect(targetId) {
+      const target = registry.get(targetId);
+      const guestConn = new MockConn(this);
+      const hostConn = new MockConn(target);
+      guestConn._other = hostConn;
+      hostConn._other = guestConn;
+      queueMicrotask(() => {
+        target._emit('connection', hostConn);
+        guestConn.open = true;
+        hostConn.open = true;
+        guestConn._emit('open');
+        hostConn._emit('open');
+      });
+      return guestConn;
+    }
+    destroy() {
+      registry.delete(this.id);
+    }
+  }
+
+  return new Promise((resolve, reject) => {
+    const hostPeer = new PeerRivalTransport({ PeerClass: MockPeer });
+    const guestPeer = new PeerRivalTransport({ PeerClass: MockPeer });
+    const hostCtrl = new GameController(new RivalTransport(), hostPeer);
+    const guestCtrl = new GameController(new RivalTransport(), guestPeer);
+
+    hostCtrl.hostP2PRoom('CELL01');
+
+    setTimeout(() => {
+      try {
+        assert.equal(hostCtrl.state.p2p.status, 'waiting');
+        guestCtrl.joinP2PRoom('CELL01');
+
+        setTimeout(() => {
+          try {
+            // 1. Both started on identical seed & identical opening 8-card hand!
+            assert.equal(hostCtrl.state.screen, 'PLAYING');
+            assert.equal(guestCtrl.state.screen, 'PLAYING');
+            assert.equal(hostCtrl.state.seed, 'CELL01');
+            assert.equal(guestCtrl.state.seed, 'CELL01');
+            assert.deepEqual(
+              hostCtrl.state.hand.map((c) => `${c.rank}${c.suit}`),
+              guestCtrl.state.hand.map((c) => `${c.rank}${c.suit}`)
+            );
+
+            // 2. Host plays a card -> Guest sees Host's score update live in Rival bar
+            hostCtrl.toggleCardSelect(hostCtrl.state.hand[0].id);
+            const played = hostCtrl.playSelectedHand();
+            assert.equal(guestCtrl.state.rival.score, played.totalScore);
+
+            // 3. Host beats Blind 1 -> Card Send -> sends card to Guest -> Guest deck grows to 53
+            hostCtrl.state.currentScore = hostCtrl.state.targetScore - 1;
+            hostCtrl.toggleCardSelect(hostCtrl.state.hand[0].id);
+            hostCtrl.playSelectedHand();
+            assert.equal(hostCtrl.state.screen, 'CARD_SEND');
+            hostCtrl.selectCardToSend(hostCtrl.state.cardSend.cards[0].id);
+            hostCtrl.confirmCardSend();
+            assert.equal(hostCtrl.state.deck.length, 51);
+            assert.equal(guestCtrl.state.deck.length, 53);
+            assert.equal(guestCtrl.state.rival.phase, 'shop');
+
+            // 4. Host buys a Normal Curse Pack & sends a Curse -> lands in Guest's queuedCurses
+            hostCtrl.state.cash = 20;
+            hostCtrl.buyCursePack('normal');
+            hostCtrl.toggleCurseOption(hostCtrl.state.cursePicker.options[0].id);
+            hostCtrl.confirmCursePackSend();
+            assert.equal(guestCtrl.state.queuedCurses.length, 1);
+
+            // 5. Speed Bonus: Host enters Ante 2 first (+$3); Guest entering Ante 2 later gets $0
+            const hostCashBefore = hostCtrl.state.cash;
+            hostCtrl._startBlind(2, 0, true);
+            assert.equal(hostCtrl.state.cash, hostCashBefore + SPEED_BONUS_CASH);
+            const guestCashBefore = guestCtrl.state.cash;
+            guestCtrl._startBlind(2, 0, true);
+            assert.equal(guestCtrl.state.cash, guestCashBefore);
+
+            // 6. Sudden Death: Guest busts -> Host immediately wins!
+            guestCtrl.state.handsLeft = 1;
+            guestCtrl.state.currentScore = 0;
+            guestCtrl.toggleCardSelect(guestCtrl.state.hand[0].id);
+            guestCtrl.playSelectedHand();
+            assert.equal(guestCtrl.state.screen, 'GAME_OVER');
+            assert.equal(guestCtrl.state.gameOver.won, false);
+            assert.equal(hostCtrl.state.screen, 'GAME_OVER');
+            assert.equal(hostCtrl.state.gameOver.won, true);
+
+            // 7. Live Rematch over same open connection -> both restart on same new seed!
+            hostCtrl.requestRematch();
+            assert.equal(hostCtrl.state.screen, 'PLAYING');
+            assert.equal(guestCtrl.state.screen, 'PLAYING');
+            assert.equal(hostCtrl.state.seed, guestCtrl.state.seed);
+            assert.notEqual(hostCtrl.state.seed, 'CELL01');
+
+            hostPeer.stop();
+            guestPeer.stop();
+            resolve();
+          } catch (err) {
+            hostPeer.stop();
+            guestPeer.stop();
+            reject(err);
+          }
+        }, 25);
+      } catch (err) {
+        hostPeer.stop();
+        guestPeer.stop();
+        reject(err);
+      }
+    }, 25);
+  });
+});
+
 
