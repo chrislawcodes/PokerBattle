@@ -1,0 +1,1260 @@
+/**
+ * Mobile-first DOM Renderer for PokerBattle.
+ *
+ * Strictly zero-scroll at 390×844 portrait, strictly tap-driven (no hover states).
+ * Cleanly separates UI modals (Joker inspector, Curse details, Deck viewer, Hands guide)
+ * from core GameController state.
+ */
+
+import {
+  RANK_LABEL,
+  SUIT_META,
+  SUITS,
+  ENHANCEMENTS,
+  formatCardShort,
+} from '../engine/cards.js';
+import {
+  CURSE_PACK_TIERS,
+  formatCurseLabel,
+  formatCurseDetail,
+} from '../engine/curses.js';
+import { MAX_JOKERS, getJokerSellValue } from '../engine/jokers.js';
+import { HAND_TYPES, getHandStats } from '../engine/poker.js';
+import { getBlindInfo, getNextBlindPosition, MAX_ANTE } from '../engine/blinds.js';
+import { BOT_SPEED_PROFILES } from '../net/BotRivalTransport.js';
+import { MAX_SELECT, SHOP_REROLL_COST } from '../game/GameController.js';
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+export class Renderer {
+  constructor(controller, gameRoot, modalRoot) {
+    this.ctrl = controller;
+    this.gameRoot = gameRoot;
+    this.modalRoot = modalRoot;
+
+    // Local UI-only overlay state (never mutates core game rules)
+    this.uiModal = null; // null | { type: 'joker', index } | { type: 'curses' } | { type: 'deck' } | { type: 'hands' } | { type: 'menu' }
+    this._activeToastId = null;
+    this._toastTimer = null;
+
+    this._bindDelegatedEvents();
+  }
+
+  render(state, meta = {}) {
+    // Auto-clear transient toast after 3.2s
+    const newestAlert = state.alerts[0] || null;
+    if (newestAlert && newestAlert.id !== this._activeToastId) {
+      this._activeToastId = newestAlert.id;
+      clearTimeout(this._toastTimer);
+      this._toastTimer = setTimeout(() => {
+        const el = this.gameRoot.querySelector('.alert-toast');
+        if (el) el.remove();
+      }, 3200);
+    }
+
+    // Fast-path: periodic rival bar progress ticks update ONLY the top rival bar
+    // so interactive cards & buttons are never torn down mid-tap.
+    if (meta.rivalOnly && state.screen !== 'TITLE' && state.screen !== 'GAME_OVER') {
+      const existingBar = this.gameRoot.querySelector('.rival-bar');
+      if (existingBar) {
+        const tpl = document.createElement('template');
+        tpl.innerHTML = this._renderRivalBar(state).trim();
+        const nextBar = tpl.content.firstElementChild;
+        if (nextBar) {
+          existingBar.replaceWith(nextBar);
+          return;
+        }
+      }
+    }
+
+    if (state.screen === 'TITLE') {
+      this.uiModal = null;
+      this.gameRoot.innerHTML = this._renderTitle(state);
+    } else if (state.screen === 'PLAYING') {
+      this.gameRoot.innerHTML =
+        this._renderRivalBar(state) +
+        this._renderToast(state) +
+        this._renderPlayScreen(state);
+    } else if (state.screen === 'CARD_SEND') {
+      this.uiModal = null;
+      this.gameRoot.innerHTML =
+        this._renderRivalBar(state) +
+        this._renderToast(state) +
+        this._renderCardSendScreen(state);
+    } else if (state.screen === 'SHOP') {
+      this.gameRoot.innerHTML =
+        this._renderRivalBar(state) +
+        this._renderToast(state) +
+        this._renderShopScreen(state);
+    } else if (state.screen === 'GAME_OVER') {
+      this.uiModal = null;
+      this.gameRoot.innerHTML = this._renderGameOver(state);
+    }
+
+    this._renderModal(state);
+  }
+
+  _renderToast(state) {
+    const alert = state.alerts[0];
+    if (!alert || Date.now() - alert.ts > 3200) return '';
+    return `
+      <div class="alert-toast">
+        <div class="alert-pill kind-${escapeHtml(alert.kind)}">${escapeHtml(alert.text)}</div>
+      </div>
+    `;
+  }
+
+  /* ========================================================================
+     TITLE SCREEN
+     ======================================================================== */
+  _renderTitle(state) {
+    const speeds = Object.values(BOT_SPEED_PROFILES);
+    return `
+      <section class="title-screen" aria-label="Start Screen">
+        <div class="title-hero">
+          <div class="title-suits" aria-hidden="true">
+            <span class="s-spade">♠</span>
+            <span class="s-heart">♥</span>
+            <span class="s-club">♣</span>
+            <span class="s-diamond">♦</span>
+          </div>
+          <h1>POKER<span class="title-accent">BATTLE</span></h1>
+          <p class="title-subtitle">
+            Fast-paced 2-player Balatro race. First to conquer Ante ${MAX_ANTE} wins — fail any Blind and it's sudden death.
+          </p>
+        </div>
+
+        <div class="title-card">
+          <div>
+            <div class="field-label">
+              <span>Shared 6-Char Seed</span>
+              <span>Identical Deck &amp; Shop</span>
+            </div>
+            <div class="seed-row">
+              <input
+                id="seed-input"
+                class="seed-input"
+                type="text"
+                maxlength="6"
+                value="${escapeHtml(state.seed)}"
+                autocomplete="off"
+                spellcheck="false"
+                aria-label="Game Seed"
+              />
+              <button
+                id="btn-random-seed"
+                class="btn btn-ghost seed-btn"
+                data-action="random-seed"
+                aria-label="Randomize Seed"
+              >🎲</button>
+            </div>
+          </div>
+
+          <div>
+            <div class="field-label">
+              <span>Rival Bot Speed</span>
+              <span>Phase 1 Simulator</span>
+            </div>
+            <div class="speed-grid" role="radiogroup" aria-label="Bot Speed">
+              ${speeds
+                .map(
+                  (p) => `
+                  <button
+                    id="speed-${p.id}"
+                    class="speed-option ${state.botSpeed === p.id ? 'is-active' : ''}"
+                    data-action="set-speed"
+                    data-speed="${p.id}"
+                    aria-pressed="${state.botSpeed === p.id}"
+                  >
+                    <span class="speed-name">${escapeHtml(p.label)}</span>
+                    <span class="speed-sub">${p.id === 'chill' ? 'Relaxed' : p.id === 'normal' ? 'Balanced' : 'Pressure'}</span>
+                  </button>
+                `
+                )
+                .join('')}
+            </div>
+          </div>
+
+          <div class="rules-mini">
+            <div class="rule-chip">
+              <strong>Card Send (1 of 10)</strong>
+              Thin 1 card after every Blind &amp; stuff it in Rival's deck.
+            </div>
+            <div class="rule-chip">
+              <strong>Tiered Curse Packs</strong>
+              Send Blindfold, Tax, Jammed Slot &amp; more from the Shop.
+            </div>
+            <div class="rule-chip">
+              <strong>+$3 Speed Bonus</strong>
+              First player to enter each new Ante pockets $3.
+            </div>
+            <div class="rule-chip">
+              <strong>Catch-Up Shield</strong>
+              1 full Ante behind pauses incoming Rival cards.
+            </div>
+          </div>
+        </div>
+
+        <div class="title-cta-wrap">
+          <button id="btn-start-race" class="btn btn-gold btn-start" data-action="start-match">
+            Deal &amp; Start Race
+          </button>
+          <div class="title-footer-note">
+            Seed URL supported (?seed=${escapeHtml(state.seed)}) · Zero-scroll mobile layout
+          </div>
+        </div>
+      </section>
+    `;
+  }
+
+  /* ========================================================================
+     1. TOP BAR — RIVAL PROGRESS TRACKER
+     ======================================================================== */
+  _renderRivalBar(state) {
+    const r = state.rival;
+    const pct = Math.round((r.progress || 0) * 100);
+    const totalIncomingCurses = state.activeCurses.length + state.queuedCurses.length;
+    const scoreTxt =
+      r.phase === 'shop'
+        ? 'IN SHOP'
+        : `${r.score.toLocaleString()}/${r.target.toLocaleString()}`;
+
+    return `
+      <header class="rival-bar" aria-label="Rival Progress Tracker">
+        <div class="rival-top-row">
+          <div class="rival-identity">
+            <span class="rival-tag">RIVAL</span>
+            <span class="rival-pos">ANTE ${r.ante}/${MAX_ANTE} · ${escapeHtml(r.blindName)}</span>
+            <span class="rival-pos-sub">🃏${r.deckSize}</span>
+          </div>
+          <div class="rival-badges">
+            ${
+              state.catchupActive
+                ? `<button id="btn-catchup-info" class="mini-pill is-shield" data-action="open-curses">🛡️ ${state.pausedIncomingCards.length > 0 ? state.pausedIncomingCards.length : 'SHIELD'}</button>`
+                : ''
+            }
+            <button
+              id="btn-curse-alerts"
+              class="mini-pill ${totalIncomingCurses > 0 ? 'is-curse' : ''}"
+              data-action="open-curses"
+              aria-label="Inspect Active and Queued Curses"
+            >
+              ☠️ ${state.activeCurses.length}${state.queuedCurses.length > 0 ? `+${state.queuedCurses.length}` : ''}
+            </button>
+          </div>
+        </div>
+        <div class="rival-progress-row">
+          <div class="rival-track" aria-hidden="true">
+            <div class="rival-fill ${r.phase === 'shop' ? 'is-shop' : ''}" style="width:${pct}%"></div>
+          </div>
+          <span class="rival-score-txt">${scoreTxt}</span>
+        </div>
+      </header>
+    `;
+  }
+
+  /* ========================================================================
+     2-4. MAIN PLAY SCREEN
+     ======================================================================== */
+  _renderPlayScreen(state) {
+    const scorePct = Math.min(100, Math.round((state.currentScore / Math.max(1, state.targetScore)) * 100));
+    const isBoss = state.blindIndex === 2;
+    const hasTax = state.targetScore > state.baseTarget;
+    const preview = this.ctrl.getSelectedPreview();
+    const cursedSuits = new Set(this.ctrl.getActiveCursedSuitsForCurrentHand());
+    const selCount = state.selectedIds.size;
+
+    return `
+      <section class="play-main" aria-label="Tabletop">
+        <!-- Scoreboard & Active Curses -->
+        <div class="scoreboard-panel">
+          <div class="blind-header">
+            <div class="blind-badge ${isBoss ? 'is-boss' : ''}">
+              <span class="ante-tag">ANTE ${state.ante}/${MAX_ANTE}</span>
+              <span>${escapeHtml(state.blindName)}</span>
+            </div>
+            <div class="target-chip">
+              ${hasTax ? `<span class="tax-tag">+TAX</span>` : ''}
+              <span>GOAL</span>
+              <span class="target-num">${state.targetScore.toLocaleString()}</span>
+            </div>
+          </div>
+
+          <div class="score-row">
+            <div class="score-big">${state.currentScore.toLocaleString()}</div>
+            <div class="score-bar-wrap">
+              <div class="score-track">
+                <div class="score-fill" style="width:${scorePct}%"></div>
+              </div>
+              <div class="score-pct-row">
+                <span>${scorePct}% CLEARED</span>
+                <span>SEED ${escapeHtml(state.seed)}</span>
+              </div>
+            </div>
+          </div>
+
+          ${this._renderActiveCurseStrip(state)}
+          ${this._renderFormulaBar(state, preview)}
+        </div>
+
+        <!-- Stats Strip -->
+        <div class="stats-strip">
+          <div class="stat-tile">
+            <span class="stat-k">Hands</span>
+            <span class="stat-v c-hands">${state.handsLeft}</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-k">Discards</span>
+            <span class="stat-v c-discards">${state.discardsLeft}</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-k">Cash</span>
+            <span class="stat-v c-cash">$${state.cash}</span>
+          </div>
+          <button id="btn-view-deck" class="stat-tile is-btn" data-action="open-deck" aria-label="View Deck">
+            <span class="stat-k">Deck</span>
+            <span class="stat-v c-deck">${state.drawPile.length}/${state.deck.length}</span>
+          </button>
+        </div>
+
+        <!-- 5 Joker Slots -->
+        <div class="joker-tray" aria-label="Active Jokers">
+          ${this._renderJokerSlots(state)}
+        </div>
+
+        <!-- Hand of Cards -->
+        <div class="hand-zone" aria-label="Your Hand">
+          <div class="hand-meta-row">
+            <span>Tap cards to select (<span class="hand-select-count">${selCount}/${MAX_SELECT}</span>)</span>
+            ${
+              selCount > 0
+                ? `<button id="btn-clear-sel" class="clear-sel-btn" data-action="clear-selection">Clear</button>`
+                : `<span>${state.hand.length} in hand</span>`
+            }
+          </div>
+          <div class="hand-fan">
+            ${state.hand
+              .map((card, idx) => this._renderHandCard(card, idx, state, cursedSuits))
+              .join('')}
+          </div>
+        </div>
+      </section>
+
+      <!-- Bottom Action Bar -->
+      <footer class="bottom-bar" aria-label="Controls">
+        <div class="action-primary-row">
+          <button
+            id="btn-play-hand"
+            class="btn btn-play btn-big-action"
+            data-action="play-hand"
+            ${selCount === 0 || state.handsLeft <= 0 ? 'disabled' : ''}
+          >
+            <span>Play Hand</span>
+            <span class="btn-sub-label">${selCount > 0 ? `${selCount} card${selCount > 1 ? 's' : ''}` : 'Select 1–5'}</span>
+          </button>
+          <button
+            id="btn-discard"
+            class="btn btn-discard btn-big-action"
+            data-action="discard-hand"
+            ${selCount === 0 || state.discardsLeft <= 0 ? 'disabled' : ''}
+          >
+            <span>Discard</span>
+            <span class="btn-sub-label">${state.discardsLeft} left</span>
+          </button>
+        </div>
+        <div class="action-util-row">
+          <button id="btn-sort-toggle" class="btn btn-ghost btn-util" data-action="toggle-sort">
+            Sort: ${state.sortMode === 'rank' ? 'Rank' : 'Suit'}
+          </button>
+          <button id="btn-hands-guide" class="btn btn-ghost btn-util" data-action="open-hands">
+            Hands Lv
+          </button>
+          <button id="btn-menu" class="btn btn-ghost btn-util" data-action="open-menu">
+            Menu
+          </button>
+        </div>
+      </footer>
+    `;
+  }
+
+  _renderActiveCurseStrip(state) {
+    if (state.activeCurses.length === 0 && state.queuedCurses.length === 0) {
+      return '';
+    }
+    return `
+      <div class="active-curses-row">
+        ${state.activeCurses
+          .map((c) => {
+            const firstHandOnly = c.id === 'jammed_slot' || c.id === 'cursed_suit';
+            const spent = firstHandOnly && state.handsPlayedThisBlind > 0;
+            return `
+              <button class="curse-chip ${spent ? 'is-spent' : ''}" data-action="open-curses">
+                <span>${c.icon}</span>
+                <span>${escapeHtml(formatCurseLabel(c))}</span>
+              </button>
+            `;
+          })
+          .join('')}
+        ${
+          state.queuedCurses.length > 0
+            ? `<button class="curse-queue-chip" data-action="open-curses">NEXT: +${state.queuedCurses.length} ☠️</button>`
+            : ''
+        }
+      </div>
+    `;
+  }
+
+  _renderFormulaBar(state, preview) {
+    if (preview) {
+      return `
+        <div class="formula-bar">
+          <div class="formula-hand">
+            <span class="formula-name">${escapeHtml(preview.handName)}</span>
+            <span class="formula-lvl">Lv.${preview.level}</span>
+          </div>
+          <div class="formula-math">
+            <span class="chip-box">${preview.chips}</span>
+            <span class="math-x">×</span>
+            <span class="mult-box">${preview.mult}</span>
+          </div>
+        </div>
+      `;
+    }
+
+    const last = state.lastScoreBreakdown;
+    if (last) {
+      return `
+        <div class="formula-bar">
+          <div class="formula-hand">
+            <span class="formula-name">Last: ${escapeHtml(last.shortName)}</span>
+            ${last.cashLost > 0 ? `<span class="tax-tag">-$${last.cashLost}</span>` : ''}
+          </div>
+          <div class="formula-math">
+            <span class="chip-box">${last.finalChips}</span>
+            <span class="math-x">×</span>
+            <span class="mult-box">${last.finalMult}</span>
+            <span class="math-result">=${last.totalScore.toLocaleString()}</span>
+          </div>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="formula-bar">
+        <div class="formula-idle">
+          <span>Tap cards below to build a poker hand</span>
+          <span>4H / 3D</span>
+        </div>
+      </div>
+    `;
+  }
+
+  _renderJokerSlots(state) {
+    const slots = [];
+    for (let i = 0; i < MAX_JOKERS; i++) {
+      const joker = state.jokers[i];
+      if (!joker) {
+        slots.push(`<div class="joker-slot is-empty">Joker ${i + 1}</div>`);
+        continue;
+      }
+      const isJammed =
+        state.screen === 'PLAYING' &&
+        state.handsPlayedThisBlind === 0 &&
+        state.jammedJokerIndex === i;
+      slots.push(`
+        <button
+          id="joker-slot-${i}"
+          class="joker-slot is-filled rarity-${joker.rarity} ${isJammed ? 'is-jammed' : ''}"
+          data-action="inspect-joker"
+          data-index="${i}"
+          aria-label="${escapeHtml(joker.name)}"
+        >
+          <span class="joker-icon">${joker.icon}</span>
+          <span class="joker-name">${escapeHtml(joker.name)}</span>
+          <span class="joker-badge">${escapeHtml(joker.badge)}</span>
+          ${
+            isJammed
+              ? `<div class="joker-jam-overlay"><span>🔒</span><span>JAMMED</span></div>`
+              : ''
+          }
+        </button>
+      `);
+    }
+    return slots.join('');
+  }
+
+  _renderHandCard(card, idx, state, cursedSuits) {
+    const isSelected = state.selectedIds.has(card.id);
+    const isFaceDown = state.faceDownIds.has(card.id);
+    const total = state.hand.length;
+    const mid = (total - 1) / 2;
+    const offset = idx - mid;
+    const rot = (offset * 1.45).toFixed(1);
+    const archY = Math.round(Math.abs(offset) * Math.abs(offset) * 0.85);
+    const baseTransform = `translateY(${archY}px) rotate(${rot}deg)`;
+
+    if (isFaceDown) {
+      return `
+        <button
+          class="playing-card is-facedown ${isSelected ? 'is-selected' : ''}"
+          style="transform:${baseTransform}; z-index:${idx + 1};"
+          data-action="toggle-card"
+          data-card-id="${escapeHtml(card.id)}"
+          aria-label="Face-down card"
+          aria-pressed="${isSelected}"
+        >
+          <span class="facedown-mark">?</span>
+        </button>
+      `;
+    }
+
+    const suitMeta = SUIT_META[card.suit];
+    const enh = card.enhancement ? ENHANCEMENTS[card.enhancement] : null;
+    const isCursed = cursedSuits.has(card.suit);
+
+    return `
+      <button
+        class="playing-card suit-${card.suit} ${enh ? `enh-${enh.id}` : ''} ${isSelected ? 'is-selected' : ''} ${isCursed ? 'is-cursed-suit' : ''}"
+        style="transform:${baseTransform}; z-index:${idx + 1};"
+        data-action="toggle-card"
+        data-card-id="${escapeHtml(card.id)}"
+        aria-label="${RANK_LABEL[card.rank]} of ${suitMeta.label}${enh ? `, ${enh.name}` : ''}"
+        aria-pressed="${isSelected}"
+      >
+        <div class="card-corner">
+          <span class="card-rank">${RANK_LABEL[card.rank]}</span>
+          <span class="card-suit-sm">${suitMeta.symbol}</span>
+        </div>
+        ${enh ? `<span class="card-enh-badge">${enh.badge}</span>` : ''}
+        ${card.fromRival ? `<span class="card-rival-dot">RIVAL</span>` : ''}
+        <span class="card-center-suit" aria-hidden="true">${suitMeta.symbol}</span>
+      </button>
+    `;
+  }
+
+  /* ========================================================================
+     CARD SEND SCREEN (1 OF 10 — 2 ROWS OF 5)
+     ======================================================================== */
+  _renderCardSendScreen(state) {
+    const cs = state.cardSend;
+    const payout = state.lastBlindPayout;
+    const selectedCard = cs.cards.find((c) => c.id === cs.selectedCardId) || null;
+
+    return `
+      <section class="phase-screen" aria-label="Card Send">
+        <div class="phase-header">
+          <div class="phase-title-row">
+            <h2 class="phase-title">Blind Cleared! Card Send</h2>
+            ${payout ? `<span class="payout-badge">+$${payout.totalPayout}</span>` : ''}
+          </div>
+          <p class="phase-sub">
+            Pick <strong>1 of 10</strong> cards to remove from your deck and add straight into Rival's deck (as a normal card), or Skip.
+          </p>
+        </div>
+
+        <div class="sort-legend">
+          <span>← Plain Cards (Fast Thin)</span>
+          <span>Upgraded →</span>
+        </div>
+
+        <div class="card-send-grid" role="listbox" aria-label="10 Cards to Send">
+          ${cs.cards
+            .map((card) => {
+              const suitMeta = SUIT_META[card.suit];
+              const enh = card.enhancement ? ENHANCEMENTS[card.enhancement] : null;
+              const isSelected = cs.selectedCardId === card.id;
+              return `
+                <button
+                  class="playing-card send-card-cell suit-${card.suit} ${enh ? `enh-${enh.id}` : ''} ${isSelected ? 'is-selected' : ''}"
+                  data-action="select-send-card"
+                  data-card-id="${escapeHtml(card.id)}"
+                  aria-selected="${isSelected}"
+                >
+                  <div class="card-corner">
+                    <span class="card-rank">${RANK_LABEL[card.rank]}</span>
+                    <span class="card-suit-sm">${suitMeta.symbol}</span>
+                  </div>
+                  ${enh ? `<span class="card-enh-badge">${enh.badge}</span>` : ''}
+                  ${card.fromRival ? `<span class="card-rival-dot">RIVAL</span>` : ''}
+                  <span class="card-center-suit" aria-hidden="true">${suitMeta.symbol}</span>
+                </button>
+              `;
+            })
+            .join('')}
+        </div>
+
+        <div class="phase-footer-actions">
+          <button id="btn-skip-send" class="btn btn-ghost btn-phase" data-action="skip-send">
+            Skip
+          </button>
+          <button
+            id="btn-confirm-send"
+            class="btn btn-gold btn-phase"
+            data-action="confirm-send"
+            ${selectedCard ? '' : 'disabled'}
+          >
+            ${selectedCard ? `Send ${formatCardShort(selectedCard)} → Rival` : 'Tap 1 Card'}
+          </button>
+        </div>
+      </section>
+    `;
+  }
+
+  /* ========================================================================
+     SHOP SCREEN (Jokers + Upgrade + 3-Tier Curse Packs)
+     ======================================================================== */
+  _renderShopScreen(state) {
+    const shop = state.shop;
+    const nextPos = getNextBlindPosition(state.ante, state.blindIndex);
+    const nextBlind = getBlindInfo(nextPos.ante, nextPos.blindIndex);
+    const surge = state.cursePacksBoughtThisAnte * 2;
+    const jokersFull = state.jokers.length >= MAX_JOKERS;
+
+    return `
+      <section class="shop-screen" aria-label="Shop">
+        <div class="shop-top-strip">
+          <div class="shop-heading">
+            <span class="shop-title">THE SHOP</span>
+            <span class="shop-next-info">
+              Next: Ante ${nextBlind.ante} ${nextBlind.shortName} (${nextBlind.baseTarget.toLocaleString()})${nextPos.enteredNewAnte ? ' · Surge Resets!' : ''}
+            </span>
+          </div>
+          <div class="shop-cash-box">
+            <span class="shop-cash-val">$${state.cash}</span>
+          </div>
+        </div>
+
+        <!-- Owned Jokers (tap to inspect / sell) -->
+        <div class="joker-tray" aria-label="Your Jokers">
+          ${this._renderJokerSlots(state)}
+        </div>
+
+        <!-- Slot 1 & 2: Jokers -->
+        <div class="shop-section">
+          <div class="shop-section-head">
+            <span>Jokers (${state.jokers.length}/${MAX_JOKERS})</span>
+            <span>Tap owned Joker above to sell</span>
+          </div>
+          <div class="shop-jokers-grid">
+            ${shop.jokers
+              .map((slot, idx) => {
+                const canAfford = state.cash >= slot.cost;
+                const disabled = slot.sold || !canAfford || jokersFull;
+                return `
+                  <button
+                    id="shop-joker-${idx}"
+                    class="shop-item-card ${slot.sold ? 'is-sold' : ''}"
+                    data-action="buy-joker"
+                    data-index="${idx}"
+                    ${disabled ? 'disabled' : ''}
+                  >
+                    <div class="shop-item-top">
+                      <span class="shop-item-name">${slot.joker.icon} ${escapeHtml(slot.joker.name)}</span>
+                      <span class="shop-price ${!canAfford ? 'cant-afford' : ''}">$${slot.cost}</span>
+                    </div>
+                    <div class="shop-item-desc">${escapeHtml(slot.joker.description)}</div>
+                    <div class="shop-buy-bar">
+                      ${slot.sold ? 'Sold' : jokersFull ? 'Slots Full' : canAfford ? 'Buy Joker' : 'Need Cash'}
+                    </div>
+                  </button>
+                `;
+              })
+              .join('')}
+          </div>
+        </div>
+
+        <!-- Upgrade Slot (Planet or Card Forge) -->
+        <div class="shop-section">
+          <div class="shop-section-head">
+            <span>Upgrade Slot</span>
+            <span>${shop.upgradeItem.kind === 'planet' ? 'Planet Level-Up' : 'Deck Card Forge'}</span>
+          </div>
+          <button
+            id="shop-upgrade-btn"
+            class="shop-upgrade-row ${shop.upgradeItem.sold ? 'is-sold' : ''}"
+            data-action="buy-upgrade"
+            ${shop.upgradeItem.sold || state.cash < shop.upgradeItem.cost ? 'disabled' : ''}
+          >
+            <div>
+              <div class="shop-item-name">
+                ${shop.upgradeItem.kind === 'planet' ? '🪐' : '✨'} ${escapeHtml(shop.upgradeItem.title)}
+              </div>
+              <div class="shop-item-desc">${escapeHtml(shop.upgradeItem.description)}</div>
+            </div>
+            <span class="shop-price ${state.cash < shop.upgradeItem.cost ? 'cant-afford' : ''}">
+              ${shop.upgradeItem.sold ? 'SOLD' : `$${shop.upgradeItem.cost}`}
+            </span>
+          </button>
+        </div>
+
+        <!-- Dedicated 3rd Slot: Tiered Curse Packs -->
+        <div class="shop-section">
+          <div class="shop-section-head">
+            <span>☠️ Curse Packs (Send to Rival)</span>
+            ${
+              surge > 0
+                ? `<span class="surge-pill">Anti-Spam +$${surge}</span>`
+                : `<span>+$2 per pack / Ante</span>`
+            }
+          </div>
+          <div class="curse-packs-grid">
+            ${CURSE_PACK_TIERS.map((tier) => {
+              const price = this.ctrl.getCursePackTierPrice(tier.id);
+              const canAfford = state.cash >= price;
+              return `
+                <button
+                  id="curse-pack-${tier.id}"
+                  class="curse-pack-btn"
+                  data-action="buy-curse-pack"
+                  data-tier="${tier.id}"
+                  ${canAfford ? '' : 'disabled'}
+                >
+                  <span class="curse-pack-tier">${escapeHtml(tier.shortName)}</span>
+                  <span class="curse-pack-tagline">${escapeHtml(tier.tagline)}</span>
+                  <span class="curse-pack-price">$${price}</span>
+                </button>
+              `;
+            }).join('')}
+          </div>
+        </div>
+
+        <!-- Footer: Reroll + Next Blind -->
+        <div class="shop-footer-row">
+          <button
+            id="btn-shop-reroll"
+            class="btn btn-ghost btn-shop-foot"
+            data-action="reroll-shop"
+            ${state.cash < SHOP_REROLL_COST ? 'disabled' : ''}
+          >
+            Reroll $${SHOP_REROLL_COST}
+          </button>
+          <button
+            id="btn-next-blind"
+            class="btn btn-emerald btn-shop-foot"
+            data-action="next-blind"
+          >
+            Next Blind →
+          </button>
+        </div>
+      </section>
+    `;
+  }
+
+  /* ========================================================================
+     GAME OVER SCREEN
+     ======================================================================== */
+  _renderGameOver(state) {
+    const go = state.gameOver || { won: false, reason: '' };
+    const elapsedSec = Math.max(
+      1,
+      Math.round(((state.stats.endedAt || Date.now()) - (state.stats.startedAt || Date.now())) / 1000)
+    );
+    const mins = Math.floor(elapsedSec / 60);
+    const secs = String(elapsedSec % 60).padStart(2, '0');
+
+    return `
+      <section class="gameover-screen" aria-label="Match Result">
+        <div class="gameover-banner ${go.won ? '' : 'is-loss'}">
+          <div class="gameover-kicker">${go.won ? 'RACE VICTORY' : 'SUDDEN DEATH'}</div>
+          <h1 class="gameover-title">${go.won ? 'YOU WIN!' : 'DEFEATED'}</h1>
+          <p class="gameover-reason">${escapeHtml(go.reason)}</p>
+        </div>
+
+        <div class="gameover-stats">
+          <div class="go-stat">
+            <div class="go-stat-label">Reached</div>
+            <div class="go-stat-val">Ante ${state.ante} · ${escapeHtml(state.blindShortName)}</div>
+          </div>
+          <div class="go-stat">
+            <div class="go-stat-label">Race Time</div>
+            <div class="go-stat-val">${mins}:${secs}</div>
+          </div>
+          <div class="go-stat">
+            <div class="go-stat-label">Best Hand</div>
+            <div class="go-stat-val">${state.stats.bestHandScore.toLocaleString()}</div>
+          </div>
+          <div class="go-stat">
+            <div class="go-stat-label">Speed Bonuses</div>
+            <div class="go-stat-val">${state.stats.speedBonusesWon} (+$${state.stats.speedBonusesWon * 3})</div>
+          </div>
+          <div class="go-stat">
+            <div class="go-stat-label">Cards Sent / Recv</div>
+            <div class="go-stat-val">${state.stats.cardsSent} / ${state.stats.cardsReceived}</div>
+          </div>
+          <div class="go-stat">
+            <div class="go-stat-label">Curses Sent</div>
+            <div class="go-stat-val">${state.stats.cursesSent}</div>
+          </div>
+        </div>
+
+        <div class="title-cta-wrap">
+          <button id="btn-rematch" class="btn btn-gold btn-start" data-action="rematch">
+            Rematch (Same Seed: ${escapeHtml(state.seed)})
+          </button>
+          <button id="btn-new-seed" class="btn btn-ghost btn-phase" data-action="back-title">
+            New Seed / Change Bot Speed
+          </button>
+        </div>
+      </section>
+    `;
+  }
+
+  /* ========================================================================
+     MODALS (Curse Pack Picker, Card Forge Picker, Joker Info, Curses, Deck, Hands)
+     ======================================================================== */
+  _renderModal(state) {
+    // 1. State-owned modal: Curse Pack Picker
+    if (state.cursePicker) {
+      const p = state.cursePicker;
+      const needsSuitPicker = p.selectedCurseIds.includes('cursed_suit');
+      const ready = p.selectedCurseIds.length === p.tier.pickCount;
+
+      this.modalRoot.innerHTML = `
+        <div class="sheet-backdrop">
+          <div class="sheet-card" role="dialog" aria-label="Curse Pack Picker">
+            <div class="sheet-head">
+              <h3 class="sheet-title">☠️ ${escapeHtml(p.tier.name)} (${p.selectedCurseIds.length}/${p.tier.pickCount})</h3>
+            </div>
+            <div class="sheet-body-scroll">
+              ${p.options
+                .map((opt) => {
+                  const sel = p.selectedCurseIds.includes(opt.id);
+                  return `
+                    <button
+                      class="curse-option-btn ${sel ? 'is-selected' : ''}"
+                      data-action="toggle-curse-opt"
+                      data-curse-id="${opt.id}"
+                    >
+                      <div class="curse-option-main">
+                        <span class="curse-option-icon">${opt.icon}</span>
+                        <div>
+                          <div class="curse-option-name">${escapeHtml(opt.name)}</div>
+                          <div class="curse-option-desc">${escapeHtml(opt.description)}</div>
+                        </div>
+                      </div>
+                      <span class="mini-pill">${sel ? '✓' : '+'}</span>
+                    </button>
+                  `;
+                })
+                .join('')}
+
+              ${
+                needsSuitPicker
+                  ? `
+                  <div>
+                    <div class="field-label"><span>Choose Suit to Curse (Scores 0 on 1st Hand)</span></div>
+                    <div class="suit-picker-row">
+                      ${SUITS.map(
+                        (s) => `
+                        <button
+                          class="suit-pick-btn s-${s} ${p.cursedSuitChoice === s ? 'is-active' : ''}"
+                          data-action="pick-curse-suit"
+                          data-suit="${s}"
+                          aria-label="Curse ${SUIT_META[s].label}"
+                        >${SUIT_META[s].symbol}</button>
+                      `
+                      ).join('')}
+                    </div>
+                  </div>
+                `
+                  : ''
+              }
+            </div>
+            <button
+              id="btn-send-curses"
+              class="btn btn-discard btn-phase"
+              data-action="confirm-curse-send"
+              ${ready ? '' : 'disabled'}
+            >
+              Send ${p.tier.pickCount} Curse${p.tier.pickCount > 1 ? 's' : ''} to Rival
+            </button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    // 2. State-owned modal: Card Upgrade Forge Picker
+    if (state.cardUpgradePicker) {
+      const p = state.cardUpgradePicker;
+      const enh = ENHANCEMENTS[p.enhancement];
+      this.modalRoot.innerHTML = `
+        <div class="sheet-backdrop">
+          <div class="sheet-card" role="dialog" aria-label="Upgrade Card">
+            <div class="sheet-head">
+              <h3 class="sheet-title">✨ Apply ${escapeHtml(enh.name)} (${enh.badge})</h3>
+              <button class="sheet-close" data-action="cancel-upgrade" aria-label="Cancel">✕</button>
+            </div>
+            <p class="phase-sub">${escapeHtml(enh.description)}. Tap a card to forge it ($${p.cost}):</p>
+            <div class="upgrade-grid">
+              ${p.cards
+                .map((c) => {
+                  const m = SUIT_META[c.suit];
+                  return `
+                    <button
+                      class="playing-card upgrade-card-btn suit-${c.suit}"
+                      data-action="apply-upgrade"
+                      data-card-id="${escapeHtml(c.id)}"
+                    >
+                      <div class="card-corner">
+                        <span class="card-rank">${RANK_LABEL[c.rank]}</span>
+                        <span class="card-suit-sm">${m.symbol}</span>
+                      </div>
+                      <span class="card-center-suit">${m.symbol}</span>
+                    </button>
+                  `;
+                })
+                .join('')}
+            </div>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    // 3. UI-only modals
+    if (!this.uiModal) {
+      this.modalRoot.innerHTML = '';
+      return;
+    }
+
+    if (this.uiModal.type === 'joker') {
+      const idx = this.uiModal.index;
+      const joker = state.jokers[idx];
+      if (!joker) {
+        this.uiModal = null;
+        this.modalRoot.innerHTML = '';
+        return;
+      }
+      const sellVal = getJokerSellValue(joker);
+      const isJammed =
+        state.screen === 'PLAYING' &&
+        state.handsPlayedThisBlind === 0 &&
+        state.jammedJokerIndex === idx;
+
+      this.modalRoot.innerHTML = `
+        <div class="sheet-backdrop" data-action="close-modal">
+          <div class="sheet-card" data-stop-prop="1" role="dialog" aria-label="${escapeHtml(joker.name)}">
+            <div class="sheet-head">
+              <h3 class="sheet-title">${joker.icon} ${escapeHtml(joker.name)}</h3>
+              <button class="sheet-close" data-action="close-modal" aria-label="Close">✕</button>
+            </div>
+            <div class="rule-chip">
+              <strong>${escapeHtml(joker.rarity.toUpperCase())} · ${escapeHtml(joker.badge)}</strong>
+              ${escapeHtml(joker.description)}
+              ${isJammed ? '<br><br>🔒 Currently disabled on Hand 1 by Jammed Slot curse.' : ''}
+            </div>
+            <div class="phase-footer-actions">
+              <button class="btn btn-discard btn-shop-foot" data-action="sell-joker" data-index="${idx}">
+                Sell +$${sellVal}
+              </button>
+              <button class="btn btn-ghost btn-shop-foot" data-action="close-modal">
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (this.uiModal.type === 'curses') {
+      this.modalRoot.innerHTML = `
+        <div class="sheet-backdrop" data-action="close-modal">
+          <div class="sheet-card" data-stop-prop="1" role="dialog" aria-label="Curses and Alerts">
+            <div class="sheet-head">
+              <h3 class="sheet-title">☠️ Curses &amp; Guardrail</h3>
+              <button class="sheet-close" data-action="close-modal" aria-label="Close">✕</button>
+            </div>
+            <div class="sheet-body-scroll">
+              <div class="field-label"><span>Active This Blind (${state.activeCurses.length}/2 Max)</span></div>
+              ${
+                state.activeCurses.length === 0
+                  ? `<div class="rule-chip">No active curses on this Blind.</div>`
+                  : state.activeCurses
+                      .map(
+                        (c) => `
+                      <div class="rule-chip">
+                        <strong>${c.icon} ${escapeHtml(formatCurseLabel(c))}</strong>
+                        ${escapeHtml(formatCurseDetail(c))}
+                      </div>
+                    `
+                      )
+                      .join('')
+              }
+              <div class="field-label"><span>Queued for Next Blind (${state.queuedCurses.length})</span></div>
+              ${
+                state.queuedCurses.length === 0
+                  ? `<div class="rule-chip">Curse queue is empty.</div>`
+                  : state.queuedCurses
+                      .map(
+                        (c) => `
+                      <div class="rule-chip">
+                        <strong>${c.icon} ${escapeHtml(formatCurseLabel(c))}</strong>
+                        Activates on a future Blind (max 2 active per Blind).
+                      </div>
+                    `
+                      )
+                      .join('')
+              }
+              <div class="field-label"><span>Catch-Up Shield</span></div>
+              <div class="rule-chip">
+                <strong>${state.catchupActive ? '🛡️ Active (1+ Ante Behind)' : 'Inactive (On Pace)'}</strong>
+                If you fall a full Ante behind your Rival, incoming sent cards pause until you catch up. Held cards: ${state.pausedIncomingCards.length}.
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (this.uiModal.type === 'deck') {
+      const counts = { spades: 0, hearts: 0, clubs: 0, diamonds: 0 };
+      let upgraded = 0;
+      let fromRival = 0;
+      for (const c of state.deck) {
+        counts[c.suit] += 1;
+        if (c.enhancement) upgraded += 1;
+        if (c.fromRival) fromRival += 1;
+      }
+      this.modalRoot.innerHTML = `
+        <div class="sheet-backdrop" data-action="close-modal">
+          <div class="sheet-card" data-stop-prop="1" role="dialog" aria-label="Deck Summary">
+            <div class="sheet-head">
+              <h3 class="sheet-title">🃏 Your Deck (${state.deck.length} Cards)</h3>
+              <button class="sheet-close" data-action="close-modal" aria-label="Close">✕</button>
+            </div>
+            <div class="deck-summary-grid">
+              ${SUITS.map(
+                (s) => `
+                <div class="deck-suit-box">
+                  <div style="font-size:20px; color:var(--suit-${SUIT_META[s].color === 'spade' ? 'spade' : SUIT_META[s].color}); background:#faf5e9; border-radius:6px; margin-bottom:4px;">${SUIT_META[s].symbol}</div>
+                  <div>${counts[s]}</div>
+                </div>
+              `
+              ).join('')}
+            </div>
+            <div class="rules-mini">
+              <div class="rule-chip"><strong>Draw Pile</strong>${state.drawPile.length} left this Blind</div>
+              <div class="rule-chip"><strong>Upgraded Cards</strong>${upgraded} enhanced</div>
+              <div class="rule-chip"><strong>From Rival</strong>${fromRival} stuffed in</div>
+              <div class="rule-chip"><strong>Seed</strong>${escapeHtml(state.seed)}</div>
+            </div>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (this.uiModal.type === 'hands') {
+      const order = [
+        'five_of_a_kind',
+        'straight_flush',
+        'four_of_a_kind',
+        'full_house',
+        'flush',
+        'straight',
+        'three_of_a_kind',
+        'two_pair',
+        'pair',
+        'high_card',
+      ];
+      this.modalRoot.innerHTML = `
+        <div class="sheet-backdrop" data-action="close-modal">
+          <div class="sheet-card" data-stop-prop="1" role="dialog" aria-label="Poker Hand Levels">
+            <div class="sheet-head">
+              <h3 class="sheet-title">Poker Hands (Chips × Mult)</h3>
+              <button class="sheet-close" data-action="close-modal" aria-label="Close">✕</button>
+            </div>
+            <div class="sheet-body-scroll">
+              ${order
+                .map((id) => {
+                  const st = getHandStats(id, state.handLevels);
+                  return `
+                    <div class="hands-table-row">
+                      <span><strong>${escapeHtml(st.name)}</strong> <span class="formula-lvl">Lv.${st.level}</span></span>
+                      <span class="formula-math">
+                        <span class="chip-box">${st.chips}</span>
+                        <span class="math-x">×</span>
+                        <span class="mult-box">${st.mult}</span>
+                      </span>
+                    </div>
+                  `;
+                })
+                .join('')}
+            </div>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (this.uiModal.type === 'menu') {
+      this.modalRoot.innerHTML = `
+        <div class="sheet-backdrop" data-action="close-modal">
+          <div class="sheet-card" data-stop-prop="1" role="dialog" aria-label="Match Menu">
+            <div class="sheet-head">
+              <h3 class="sheet-title">Race Menu · Seed ${escapeHtml(state.seed)}</h3>
+              <button class="sheet-close" data-action="close-modal" aria-label="Close">✕</button>
+            </div>
+            <button class="btn btn-gold btn-shop-foot" data-action="rematch">
+              Restart Same Seed
+            </button>
+            <button class="btn btn-discard btn-shop-foot" data-action="back-title">
+              Quit to Start Screen
+            </button>
+            <button class="btn btn-ghost btn-shop-foot" data-action="close-modal">
+              Resume Race
+            </button>
+          </div>
+        </div>
+      `;
+    }
+  }
+
+  /* ========================================================================
+     EVENT DELEGATION (Tap-driven)
+     ======================================================================== */
+  _bindDelegatedEvents() {
+    const handleClick = (e) => {
+      const target = e.target.closest('[data-action]');
+      if (!target) return;
+
+      // Prevent backdrop close when tapping inside modal card
+      if (target.dataset.action === 'close-modal' && e.target.closest('[data-stop-prop="1"]') && target === e.currentTarget) {
+        return;
+      }
+
+      const action = target.dataset.action;
+
+      switch (action) {
+        case 'random-seed':
+          this.ctrl.randomizeSeed();
+          break;
+        case 'set-speed':
+          this.ctrl.setBotSpeed(target.dataset.speed);
+          break;
+        case 'start-match': {
+          const inp = this.gameRoot.querySelector('#seed-input');
+          const seedVal = inp ? inp.value : this.ctrl.state.seed;
+          this.ctrl.startMatch(seedVal, this.ctrl.state.botSpeed);
+          break;
+        }
+        case 'toggle-card':
+          this.ctrl.toggleCardSelect(target.dataset.cardId);
+          break;
+        case 'clear-selection':
+          this.ctrl.state.selectedIds.clear();
+          this.render(this.ctrl.state);
+          break;
+        case 'play-hand':
+          this.ctrl.playSelectedHand();
+          break;
+        case 'discard-hand':
+          this.ctrl.discardSelected();
+          break;
+        case 'toggle-sort':
+          this.ctrl.toggleSortMode();
+          break;
+        case 'select-send-card':
+          this.ctrl.selectCardToSend(target.dataset.cardId);
+          break;
+        case 'confirm-send':
+          this.ctrl.confirmCardSend();
+          break;
+        case 'skip-send':
+          this.ctrl.skipCardSend();
+          break;
+        case 'buy-joker':
+          this.ctrl.buyShopJoker(Number(target.dataset.index));
+          break;
+        case 'sell-joker':
+          this.uiModal = null;
+          this.ctrl.sellJoker(Number(target.dataset.index));
+          break;
+        case 'buy-upgrade':
+          this.ctrl.buyShopUpgrade();
+          break;
+        case 'apply-upgrade':
+          this.ctrl.applyCardUpgrade(target.dataset.cardId);
+          break;
+        case 'cancel-upgrade':
+          this.ctrl.cancelCardUpgrade();
+          break;
+        case 'buy-curse-pack':
+          this.ctrl.buyCursePack(target.dataset.tier);
+          break;
+        case 'toggle-curse-opt':
+          this.ctrl.toggleCurseOption(target.dataset.curseId);
+          break;
+        case 'pick-curse-suit':
+          this.ctrl.setCursedSuitChoice(target.dataset.suit);
+          break;
+        case 'confirm-curse-send':
+          this.ctrl.confirmCursePackSend();
+          break;
+        case 'reroll-shop':
+          this.ctrl.rerollShop();
+          break;
+        case 'next-blind':
+          this.ctrl.leaveShopToNextBlind();
+          break;
+        case 'inspect-joker':
+          this.uiModal = { type: 'joker', index: Number(target.dataset.index) };
+          this._renderModal(this.ctrl.state);
+          break;
+        case 'open-curses':
+          this.uiModal = { type: 'curses' };
+          this._renderModal(this.ctrl.state);
+          break;
+        case 'open-deck':
+          this.uiModal = { type: 'deck' };
+          this._renderModal(this.ctrl.state);
+          break;
+        case 'open-hands':
+          this.uiModal = { type: 'hands' };
+          this._renderModal(this.ctrl.state);
+          break;
+        case 'open-menu':
+          this.uiModal = { type: 'menu' };
+          this._renderModal(this.ctrl.state);
+          break;
+        case 'close-modal':
+          if (e.target === target || target.classList.contains('sheet-close') || target.classList.contains('btn')) {
+            this.uiModal = null;
+            this._renderModal(this.ctrl.state);
+          }
+          break;
+        case 'rematch':
+          this.uiModal = null;
+          this.ctrl.startMatch(this.ctrl.state.seed, this.ctrl.state.botSpeed);
+          break;
+        case 'back-title':
+          this.uiModal = null;
+          this.ctrl.returnToTitle();
+          break;
+        default:
+          break;
+      }
+    };
+
+    this.gameRoot.addEventListener('click', handleClick);
+    this.modalRoot.addEventListener('click', handleClick);
+
+    // Sync seed input live without re-rendering over focus
+    this.gameRoot.addEventListener('input', (e) => {
+      if (e.target && e.target.id === 'seed-input') {
+        const cleaned = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+        e.target.value = cleaned;
+        this.ctrl.state.seed = cleaned;
+      }
+    });
+  }
+}
