@@ -188,7 +188,9 @@ for (let i = 0; i < runs; i++) {
 }
 
 const wins = results.filter((r) => r.won).length;
-const rivalFinishedFirst = results.filter((r) => !r.won && r.reason.includes('Rival beat')).length;
+const rivalFinishedFirst = results.filter(
+  (r) => !r.won && (r.reason.includes('Rival beat') || r.reason.includes('Rival conquered'))
+).length;
 const playerBusted = results.filter((r) => !r.won && r.reason.includes('Fell short')).length;
 const rivalBusted = results.filter((r) => r.won && r.reason.includes('Rival busted')).length;
 const avgAnte = (results.reduce((s, r) => s + r.ante, 0) / runs).toFixed(2);

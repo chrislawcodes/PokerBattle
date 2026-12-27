@@ -309,9 +309,15 @@ export class PeerRivalTransport extends RivalTransport {
           target,
           progress: phase === 'shop' ? 1 : Math.min(1, score / target),
           phase,
+          handsLeft: p.handsLeft ?? 4,
+          discardsLeft: p.discardsLeft ?? 3,
+          cash: p.cash ?? 0,
           deckSize: Number(p.deckSize || 52),
+          jokers: Array.isArray(p.jokers) ? p.jokers : [],
           activeCurses: Array.isArray(p.activeCurses) ? p.activeCurses : [],
           queuedCurses: Array.isArray(p.queuedCurses) ? p.queuedCurses : [],
+          lastPlay: p.lastPlay || null,
+          recentLog: Array.isArray(p.recentLog) ? p.recentLog : [],
         });
         break;
       }

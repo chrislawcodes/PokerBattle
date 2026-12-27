@@ -512,5 +512,40 @@ test('Phase 3: deferred scoring animation locks input and transitions cleanly on
   assert.equal(ctrl.state.screen, 'CARD_SEND');
 });
 
+test('Real-hand Rival Bot: score stays 0 until a discrete hand is played, then jumps by real poker hand Chips x Mult and records Jokers/log', () => {
+  const bot = new BotRivalTransport();
+  const ctrl = new GameController(bot);
+  try {
+    ctrl.startMatch('BOTRL1', 'fast');
+    clearInterval(bot._timer);
+    bot._timer = null;
+
+    // Small ticks before first action do NOT artificially add +5 to score
+    bot._tick(250);
+    assert.equal(ctrl.state.rival.score, 0);
+    assert.equal(ctrl.state.rival.lastPlay, null);
+
+    // Step until bot actually plays a hand (at most 5 action steps)
+    let sawRealHand = false;
+    for (let i = 0; i < 6; i++) {
+      bot._tick(bot._nextActionMs + 10);
+      if (ctrl.state.rival.lastPlay?.kind === 'hand') {
+        sawRealHand = true;
+        break;
+      }
+    }
+    assert.equal(sawRealHand, true);
+    assert.ok(ctrl.state.rival.score > 0);
+    assert.equal(
+      ctrl.state.rival.lastPlay.totalScore,
+      Math.round(ctrl.state.rival.lastPlay.finalChips * ctrl.state.rival.lastPlay.finalMult)
+    );
+    assert.ok(ctrl.state.rival.recentLog.length >= 1);
+  } finally {
+    bot.stop();
+  }
+});
+
+
 
 

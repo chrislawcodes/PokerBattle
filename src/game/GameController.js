@@ -133,6 +133,8 @@ export class GameController {
       lastBlindPayout: null,
       isScoringAnim: false,
       alerts: [],
+      playerRecentLog: [],
+      lastPlayerAction: null,
       rival: {
         ante: 1,
         blindIndex: 0,
@@ -142,9 +144,15 @@ export class GameController {
         target: 300,
         progress: 0,
         phase: 'blind',
+        handsLeft: 4,
+        discardsLeft: 3,
+        cash: 4,
         deckSize: 52,
+        jokers: [],
         activeCurses: [],
         queuedCurses: [],
+        lastPlay: null,
+        recentLog: [],
       },
       stats: {
         handsPlayed: 0,
@@ -519,6 +527,15 @@ export class GameController {
     }
   }
 
+  _recordPlayerAction(logText, lastPlay = null) {
+    if (logText) {
+      this.state.playerRecentLog = [logText, ...this.state.playerRecentLog].slice(0, 6);
+    }
+    if (lastPlay) {
+      this.state.lastPlayerAction = lastPlay;
+    }
+  }
+
   _sendProgressToRival() {
     this.transport.sendPlayerProgress({
       ante: this.state.ante,
@@ -531,9 +548,22 @@ export class GameController {
         this.state.screen === 'SHOP' || this.state.screen === 'CARD_SEND'
           ? 'shop'
           : 'blind',
+      handsLeft: this.state.handsLeft,
+      discardsLeft: this.state.discardsLeft,
+      cash: this.state.cash,
       deckSize: this.state.deck.length,
+      jokers: this.state.jokers.map((j) => ({
+        id: j.id,
+        name: j.name,
+        icon: j.icon,
+        badge: j.badge,
+        rarity: j.rarity,
+        description: j.description,
+      })),
       activeCurses: this.state.activeCurses,
       queuedCurses: this.state.queuedCurses,
+      lastPlay: this.state.lastPlayerAction,
+      recentLog: this.state.playerRecentLog.slice(),
     });
   }
 
@@ -618,6 +648,12 @@ export class GameController {
     this.state.discardsLeft -= 1;
 
     this._drawUpToHandSize();
+    this._recordPlayerAction(`Discarded ${toDiscard.length} cards`, {
+      kind: 'discard',
+      label: `Discarded ${toDiscard.length}`,
+      ts: Date.now(),
+    });
+    this._sendProgressToRival();
     this._notify();
     return true;
   }
@@ -690,6 +726,19 @@ export class GameController {
       cashLost,
       timestamp: Date.now(),
     };
+
+    this._recordPlayerAction(
+      `${breakdown.shortName}: ${breakdown.finalChips} × ${breakdown.finalMult} = +${breakdown.totalScore.toLocaleString()}`,
+      {
+        kind: 'hand',
+        handName: breakdown.shortName,
+        finalChips: breakdown.finalChips,
+        finalMult: breakdown.finalMult,
+        totalScore: breakdown.totalScore,
+        label: `${breakdown.shortName} +${breakdown.totalScore.toLocaleString()}`,
+        ts: Date.now(),
+      }
+    );
 
     this._sendProgressToRival();
 
@@ -896,6 +945,8 @@ export class GameController {
     this.state.cash -= slot.cost;
     this.state.jokers.push(slot.joker);
     slot.sold = true;
+    this._recordPlayerAction(`Bought ${slot.joker.icon} ${slot.joker.name}`);
+    this._sendProgressToRival();
     this._notify();
     return true;
   }
@@ -913,6 +964,8 @@ export class GameController {
       this.state.jammedJokerIndex -= 1;
     }
     this.state.cash += value;
+    this._recordPlayerAction(`Sold ${joker.icon} ${joker.name}`);
+    this._sendProgressToRival();
     this._notify();
     return true;
   }

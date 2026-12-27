@@ -310,7 +310,7 @@ export class Renderer {
     }
 
     // Fast-path: periodic rival bar progress ticks update ONLY the top rival bar
-    // so interactive cards, buttons, drag gestures & scoring animations are never torn down.
+    // (and the Rival Scout sheet if currently open) so cards & drag gestures stay undisturbed.
     if (meta.rivalOnly && state.screen !== 'TITLE' && state.screen !== 'GAME_OVER') {
       const existingBar = this.gameRoot.querySelector('.rival-bar');
       if (existingBar) {
@@ -319,6 +319,9 @@ export class Renderer {
         const nextBar = tpl.content.firstElementChild;
         if (nextBar) {
           existingBar.replaceWith(nextBar);
+          if (this.uiModal && this.uiModal.type === 'rival') {
+            this._renderModal(state);
+          }
           return;
         }
       }
@@ -621,14 +624,37 @@ export class Renderer {
           ? 'P2P'
           : 'OFF';
 
+    const rivalJokers = Array.isArray(r.jokers) ? r.jokers : [];
+    const jokerMiniHtml =
+      rivalJokers.length > 0
+        ? `<span class="rival-joker-icons" title="Rival Jokers">${rivalJokers.map((j) => j.icon).join('')}</span>`
+        : `<span class="rival-pos-sub">🃏${r.deckSize}</span>`;
+
+    const lastPlay = r.lastPlay;
+    const lastPlayFresh = lastPlay && Date.now() - (lastPlay.ts || 0) < 6500;
+    const activityPill =
+      r.phase === 'shop'
+        ? `<span class="rival-activity-pill is-shop">SHOP</span>`
+        : lastPlayFresh && lastPlay.kind === 'hand'
+          ? `<span class="rival-activity-pill is-hand">${escapeHtml(lastPlay.label)}</span>`
+          : lastPlayFresh && lastPlay.kind === 'discard'
+            ? `<span class="rival-activity-pill is-discard">${escapeHtml(lastPlay.label)}</span>`
+            : `<span class="rival-activity-pill">${r.handsLeft ?? 4}H</span>`;
+
     return `
       <header class="rival-bar" aria-label="Rival Progress Tracker">
         <div class="rival-top-row">
-          <div class="rival-identity">
+          <button
+            id="btn-scout-rival"
+            class="rival-identity rival-scout-btn"
+            data-action="open-rival"
+            aria-label="Inspect Rival Jokers and Recent Hands"
+          >
             <span class="rival-tag">${isP2P ? 'LIVE' : 'RIVAL'}</span>
-            <span class="rival-pos">ANTE ${r.ante}/${MAX_ANTE} · ${escapeHtml(r.blindName)}</span>
-            <span class="rival-pos-sub">🃏${r.deckSize}</span>
-          </div>
+            <span class="rival-pos">A${r.ante}/${MAX_ANTE} · ${escapeHtml(r.blindName)}</span>
+            ${jokerMiniHtml}
+            <span class="rival-scout-caret">▾</span>
+          </button>
           <div class="rival-badges">
             ${
               isP2P
@@ -656,12 +682,13 @@ export class Renderer {
             >${sound.isMuted() ? '🔇' : '🔊'}</button>
           </div>
         </div>
-        <div class="rival-progress-row">
+        <button class="rival-progress-row rival-progress-btn" data-action="open-rival" aria-label="Scout Rival Progress">
           <div class="rival-track" aria-hidden="true">
             <div class="rival-fill ${r.phase === 'shop' ? 'is-shop' : ''}" style="width:${pct}%"></div>
           </div>
+          ${activityPill}
           <span class="rival-score-txt">${scoreTxt}</span>
-        </div>
+        </button>
       </header>
     `;
   }
@@ -1607,6 +1634,81 @@ export class Renderer {
       return;
     }
 
+    if (this.uiModal.type === 'rival') {
+      const r = state.rival || {};
+      const rJokers = Array.isArray(r.jokers) ? r.jokers : [];
+      const rActiveCurses = Array.isArray(r.activeCurses) ? r.activeCurses : [];
+      const rQueuedCurses = Array.isArray(r.queuedCurses) ? r.queuedCurses : [];
+      const rLog = Array.isArray(r.recentLog) ? r.recentLog : [];
+
+      this.modalRoot.innerHTML = `
+        <div class="sheet-backdrop" data-action="close-modal">
+          <div class="sheet-card" data-stop-prop="1" role="dialog" aria-label="Rival Scout">
+            <div class="sheet-head">
+              <h3 class="sheet-title">🔭 Rival Scout · Ante ${r.ante || 1}/${MAX_ANTE} ${escapeHtml(r.blindName || 'Small')}</h3>
+              <button class="sheet-close" data-action="close-modal" aria-label="Close">✕</button>
+            </div>
+            <div class="sheet-body-scroll">
+              <div class="stats-strip">
+                <div class="stat-tile">
+                  <span class="stat-k">Score</span>
+                  <span class="stat-v c-cash" style="font-size:12px;">${(r.score || 0).toLocaleString()}/${(r.target || 300).toLocaleString()}</span>
+                </div>
+                <div class="stat-tile">
+                  <span class="stat-k">Hands</span>
+                  <span class="stat-v c-hands">${r.phase === 'shop' ? 'SHOP' : (r.handsLeft ?? 4)}</span>
+                </div>
+                <div class="stat-tile">
+                  <span class="stat-k">Deck</span>
+                  <span class="stat-v c-deck">${r.deckSize || 52}</span>
+                </div>
+                <div class="stat-tile">
+                  <span class="stat-k">Cursed</span>
+                  <span class="stat-v c-discards">${rActiveCurses.length}${rQueuedCurses.length ? `+${rQueuedCurses.length}` : ''}</span>
+                </div>
+              </div>
+
+              <div class="field-label"><span>Rival's Active Jokers (${rJokers.length}/${MAX_JOKERS})</span><span>Scout for Curse Counters</span></div>
+              ${
+                rJokers.length === 0
+                  ? `<div class="rule-chip">Rival doesn't own any Jokers yet.</div>`
+                  : rJokers
+                      .map(
+                        (j) => `
+                      <div class="hands-table-row">
+                        <span><strong>${j.icon} ${escapeHtml(j.name)}</strong><br><span style="font-size:10px; color:var(--ivory-muted);">${escapeHtml(j.description || '')}</span></span>
+                        <span class="joker-badge">${escapeHtml(j.badge)}</span>
+                      </div>
+                    `
+                      )
+                      .join('')
+              }
+
+              <div class="field-label"><span>Curses on Rival (${rActiveCurses.length} active · ${rQueuedCurses.length} queued)</span></div>
+              ${
+                rActiveCurses.length === 0 && rQueuedCurses.length === 0
+                  ? `<div class="rule-chip">No curses on Rival yet. Buy a Curse Pack in the Shop!</div>`
+                  : `<div class="active-curses-row" style="flex-wrap:wrap;">
+                      ${rActiveCurses.map((c) => `<span class="curse-chip">${c.icon} ${escapeHtml(formatCurseLabel(c))}</span>`).join('')}
+                      ${rQueuedCurses.map((c) => `<span class="curse-queue-chip" style="margin-left:0;">Next: ${c.icon} ${escapeHtml(formatCurseLabel(c))}</span>`).join('')}
+                    </div>`
+              }
+
+              <div class="field-label"><span>Recent Plays &amp; Actions</span></div>
+              ${
+                rLog.length === 0
+                  ? `<div class="rule-chip">Waiting for Rival's first hand...</div>`
+                  : rLog
+                      .map((entry) => `<div class="rival-log-row">${escapeHtml(entry)}</div>`)
+                      .join('')
+              }
+            </div>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
     if (this.uiModal.type === 'net') {
       const p2p = state.p2p || {};
       const iceDesc =
@@ -1948,6 +2050,11 @@ export class Renderer {
         case 'inspect-joker':
           sound.cardSelect();
           this.uiModal = { type: 'joker', index: Number(target.dataset.index) };
+          this._renderModal(this.ctrl.state);
+          break;
+        case 'open-rival':
+          sound.cardSelect();
+          this.uiModal = { type: 'rival' };
           this._renderModal(this.ctrl.state);
           break;
         case 'open-curses':
