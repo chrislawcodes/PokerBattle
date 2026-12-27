@@ -443,4 +443,62 @@ test('Phase 2 PeerRivalTransport: 2-player Host & Guest live handshake, progress
   });
 });
 
+test('Phase 3: moveJoker reorders +Mult before xMult and tracks jammedJokerIndex accurately', () => {
+  const ctrl = new GameController(new RivalTransport());
+  ctrl.startMatch('ORDER1', 'normal');
+
+  // Put Cavendish (x3) BEFORE Classic Joker (+4M) -> suboptimal order
+  ctrl.state.jokers = [getJokerById('cavendish'), getJokerById('joker_classic')];
+  ctrl.state.jammedJokerIndex = 0; // Cavendish is jammed
+
+  const pair = [createCard('spades', 10), createCard('hearts', 10)];
+  // Before reorder: Pair (10x2) + 20 chips = 30 chips; mult = 2 * 3 + 4 = 10 -> 300
+  const before = scorePlayedHand({
+    playedCards: pair,
+    handLevels: createInitialHandLevels(),
+    jokers: ctrl.state.jokers,
+    discardsLeft: 3,
+    playedHandTypesThisBlind: [],
+  });
+  assert.equal(before.totalScore, 300);
+
+  // Move Cavendish right (+1) so Classic Joker (+4M) fires BEFORE Cavendish (x3)
+  assert.equal(ctrl.moveJoker(0, 1), true);
+  assert.equal(ctrl.state.jokers[0].id, 'joker_classic');
+  assert.equal(ctrl.state.jokers[1].id, 'cavendish');
+  assert.equal(ctrl.state.jammedJokerIndex, 1); // Jammed Slot followed Cavendish!
+
+  // After reorder: mult = (2 + 4) * 3 = 18 -> 30 * 18 = 540!
+  const after = scorePlayedHand({
+    playedCards: pair,
+    handLevels: createInitialHandLevels(),
+    jokers: ctrl.state.jokers,
+    discardsLeft: 3,
+    playedHandTypesThisBlind: [],
+  });
+  assert.equal(after.totalScore, 540);
+});
+
+test('Phase 3: deferred scoring animation locks input and transitions cleanly on finishScoringAnimation()', () => {
+  const ctrl = new GameController(new RivalTransport());
+  ctrl.startMatch('ANIM01', 'normal');
+  ctrl.state.currentScore = ctrl.state.targetScore - 1;
+
+  ctrl.toggleCardSelect(ctrl.state.hand[0].id);
+  const bd = ctrl.playSelectedHand({ deferTransition: true });
+  assert.ok(bd && bd.totalScore > 0);
+  assert.equal(ctrl.state.isScoringAnim, true);
+  assert.equal(ctrl.state.screen, 'PLAYING'); // Held on tabletop until anim finishes!
+
+  // Double-playing during animation is safely ignored
+  ctrl.toggleCardSelect(ctrl.state.hand[0].id);
+  assert.equal(ctrl.playSelectedHand({ deferTransition: true }), null);
+
+  // Finishing/skipping animation immediately transitions to CARD_SEND
+  ctrl.finishScoringAnimation();
+  assert.equal(ctrl.state.isScoringAnim, false);
+  assert.equal(ctrl.state.screen, 'CARD_SEND');
+});
+
+
 

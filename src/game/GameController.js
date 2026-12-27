@@ -622,7 +622,7 @@ export class GameController {
     return true;
   }
 
-  playSelectedHand() {
+  playSelectedHand({ deferTransition = false } = {}) {
     if (
       this.state.screen !== 'PLAYING' ||
       this.state.isScoringAnim ||
@@ -659,6 +659,9 @@ export class GameController {
       this.state.cash -= cashLost;
     }
 
+    const preScore = this.state.currentScore;
+    const postScore = preScore + breakdown.totalScore;
+
     // Consume played cards from hand
     this.state.hand = this.state.hand.filter((c) => !this.state.selectedIds.has(c.id));
     this.state.discardPile.push(...playedCards);
@@ -668,7 +671,7 @@ export class GameController {
     this.state.handsLeft -= 1;
     this.state.handsPlayedThisBlind += 1;
     this.state.playedHandTypesThisBlind.push(breakdown.handType);
-    this.state.currentScore += breakdown.totalScore;
+    this.state.currentScore = postScore;
     this.state.stats.handsPlayed += 1;
     if (breakdown.totalScore > this.state.stats.bestHandScore) {
       this.state.stats.bestHandScore = breakdown.totalScore;
@@ -682,16 +685,48 @@ export class GameController {
     this.state.lastScoreBreakdown = {
       ...breakdown,
       playedCards,
+      preScore,
+      postScore,
       cashLost,
       timestamp: Date.now(),
     };
 
     this._sendProgressToRival();
 
-    // Check Blind victory or Sudden Death
-    if (this.state.currentScore >= this.state.targetScore) {
+    const outcome =
+      postScore >= this.state.targetScore
+        ? 'VICTORY'
+        : this.state.handsLeft <= 0
+          ? 'DEFEAT'
+          : 'CONTINUE';
+
+    if (deferTransition) {
+      this.state.isScoringAnim = true;
+      this._pendingOutcome = outcome;
+      this._notify();
+      return this.state.lastScoreBreakdown;
+    }
+
+    this._applyHandOutcome(outcome);
+    this._notify();
+    return this.state.lastScoreBreakdown;
+  }
+
+  finishScoringAnimation() {
+    if (!this.state.isScoringAnim) return;
+    const outcome = this._pendingOutcome || 'CONTINUE';
+    this._pendingOutcome = null;
+    this.state.isScoringAnim = false;
+    if (this.state.screen === 'PLAYING') {
+      this._applyHandOutcome(outcome);
+    }
+    this._notify();
+  }
+
+  _applyHandOutcome(outcome) {
+    if (outcome === 'VICTORY') {
       this._handleBlindVictory();
-    } else if (this.state.handsLeft <= 0) {
+    } else if (outcome === 'DEFEAT') {
       this._endGame(
         false,
         `Fell short on Ante ${this.state.ante} ${this.state.blindShortName} (${this.state.currentScore.toLocaleString()} / ${this.state.targetScore.toLocaleString()}). Sudden Death!`
@@ -699,9 +734,6 @@ export class GameController {
     } else {
       this._drawUpToHandSize();
     }
-
-    this._notify();
-    return breakdown;
   }
 
   _handleBlindVictory() {
@@ -885,6 +917,31 @@ export class GameController {
     return true;
   }
 
+  moveJoker(jokerIndex, delta) {
+    if (this.state.screen !== 'SHOP' && this.state.screen !== 'PLAYING') return false;
+    const target = jokerIndex + delta;
+    if (
+      jokerIndex < 0 ||
+      jokerIndex >= this.state.jokers.length ||
+      target < 0 ||
+      target >= this.state.jokers.length
+    ) {
+      return false;
+    }
+    const tmp = this.state.jokers[jokerIndex];
+    this.state.jokers[jokerIndex] = this.state.jokers[target];
+    this.state.jokers[target] = tmp;
+
+    // Keep Jammed Slot tracking the same physical Joker if active
+    if (this.state.jammedJokerIndex === jokerIndex) {
+      this.state.jammedJokerIndex = target;
+    } else if (this.state.jammedJokerIndex === target) {
+      this.state.jammedJokerIndex = jokerIndex;
+    }
+    this._notify();
+    return true;
+  }
+
   buyShopUpgrade() {
     if (this.state.screen !== 'SHOP' || !this.state.shop) return false;
     const item = this.state.shop.upgradeItem;
@@ -1032,6 +1089,8 @@ export class GameController {
   }
 
   _endGame(playerWon, reason, fromRival = false) {
+    this.state.isScoringAnim = false;
+    this._pendingOutcome = null;
     if (!fromRival) {
       this.transport.notifyPlayerFinished({ won: playerWon, reason });
     }

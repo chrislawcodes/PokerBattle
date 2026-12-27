@@ -23,6 +23,7 @@ import { HAND_TYPES, getHandStats } from '../engine/poker.js';
 import { getBlindInfo, getNextBlindPosition, MAX_ANTE } from '../engine/blinds.js';
 import { BOT_SPEED_PROFILES } from '../net/BotRivalTransport.js';
 import { MAX_SELECT, SHOP_REROLL_COST } from '../game/GameController.js';
+import { sound } from '../audio/SoundEngine.js';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -39,18 +40,193 @@ export class Renderer {
     this.modalRoot = modalRoot;
 
     // Local UI-only overlay state (never mutates core game rules)
-    this.uiModal = null; // null | { type: 'joker', index } | { type: 'curses' } | { type: 'deck' } | { type: 'hands' } | { type: 'menu' }
+    this.uiModal = null; // null | { type: 'joker', index } | { type: 'curses' } | { type: 'deck' } | { type: 'hands' } | { type: 'menu' } | { type: 'net' }
     this._activeToastId = null;
     this._toastTimer = null;
+    this._prevScreen = null;
+    this._animState = null;
+    this._animTimers = [];
 
     this._bindDelegatedEvents();
   }
 
+  _clearAnimTimers() {
+    for (const id of this._animTimers) clearTimeout(id);
+    this._animTimers = [];
+  }
+
+  _startScoringAnimation(breakdown) {
+    this._clearAnimTimers();
+    if (!breakdown) {
+      this.ctrl.finishScoringAnimation();
+      return;
+    }
+
+    const events = breakdown.events || [];
+    this._animState = {
+      breakdown,
+      liveChips: breakdown.baseChips,
+      liveMult: breakdown.baseMult,
+      displayScore: breakdown.preScore,
+      activeCardId: null,
+      activeJokerIndex: -1,
+      activePopLabel: '',
+      activePopKind: 'chips',
+      slammed: false,
+      isBig:
+        breakdown.totalScore >= Math.max(250, this.ctrl.state.targetScore * 0.35) ||
+        breakdown.totalScore >= 1000,
+    };
+
+    // Initial stage render (shows played cards immediately on the felt)
+    this.render(this.ctrl.state);
+
+    // Keep total animation snappy (~0.55s–0.85s max) so 2P race speed stays crisp
+    const stepMs = Math.max(65, Math.min(125, Math.floor(580 / Math.max(1, events.length))));
+
+    events.forEach((ev, idx) => {
+      const t = setTimeout(() => {
+        if (!this._animState) return;
+        if (ev.deltaChips) this._animState.liveChips = Math.round(this._animState.liveChips + ev.deltaChips);
+        if (ev.deltaMult) this._animState.liveMult = Math.round((this._animState.liveMult + ev.deltaMult) * 10) / 10;
+        if (ev.xMult && ev.xMult !== 1) {
+          this._animState.liveMult = Math.round(this._animState.liveMult * ev.xMult * 10) / 10;
+        }
+
+        this._animState.activeCardId = ev.cardId || null;
+        this._animState.activeJokerIndex = typeof ev.jokerIndex === 'number' ? ev.jokerIndex : -1;
+        this._animState.activePopLabel = ev.label || '';
+
+        if (ev.type === 'card_cursed') {
+          this._animState.activePopKind = 'curse';
+          sound.cursedZero();
+        } else if (ev.xMult && ev.xMult !== 1) {
+          this._animState.activePopKind = 'xmult';
+          sound.multTick(idx, true);
+        } else if (ev.deltaMult) {
+          this._animState.activePopKind = 'mult';
+          sound.multTick(idx, false);
+        } else {
+          this._animState.activePopKind = 'chips';
+          sound.chipTick(idx);
+        }
+
+        this._patchScoringAnimDom();
+      }, 70 + idx * stepMs);
+      this._animTimers.push(t);
+    });
+
+    // Slam total score into counter
+    const slamAt = 90 + events.length * stepMs;
+    this._animTimers.push(
+      setTimeout(() => {
+        if (!this._animState) return;
+        this._animState.liveChips = breakdown.finalChips;
+        this._animState.liveMult = breakdown.finalMult;
+        this._animState.displayScore = breakdown.postScore;
+        this._animState.activeCardId = null;
+        this._animState.activeJokerIndex = -1;
+        this._animState.slammed = true;
+        sound.handImpact(this._animState.isBig);
+        this._patchScoringAnimDom();
+
+        if (this._animState.isBig) {
+          const shell = document.getElementById('app-shell');
+          if (shell) {
+            shell.classList.remove('is-big-shake');
+            void shell.offsetWidth;
+            shell.classList.add('is-big-shake');
+          }
+        }
+      }, slamAt)
+    );
+
+    // Finish animation and execute pending Blind outcome (redraw / Card Send / Sudden Death)
+    this._animTimers.push(
+      setTimeout(() => {
+        this._finishScoringAnimation();
+      }, slamAt + 250)
+    );
+  }
+
+  _finishScoringAnimation() {
+    if (!this._animState && !this.ctrl.state.isScoringAnim) return;
+    this._clearAnimTimers();
+    this._animState = null;
+    this.ctrl.finishScoringAnimation();
+  }
+
+  _patchScoringAnimDom() {
+    const anim = this._animState;
+    if (!anim) return;
+
+    // Update formula chips/mult/result live
+    const chipEl = this.gameRoot.querySelector('.formula-bar .chip-box');
+    const multEl = this.gameRoot.querySelector('.formula-bar .mult-box');
+    const resEl = this.gameRoot.querySelector('.formula-bar .math-result');
+    if (chipEl) {
+      chipEl.textContent = String(anim.liveChips);
+      chipEl.classList.remove('is-tick-pop');
+      void chipEl.offsetWidth;
+      chipEl.classList.add('is-tick-pop');
+    }
+    if (multEl) {
+      multEl.textContent = String(anim.liveMult);
+      multEl.classList.remove('is-tick-pop');
+      void multEl.offsetWidth;
+      multEl.classList.add('is-tick-pop');
+    }
+    if (resEl && anim.slammed) {
+      resEl.textContent = `=${anim.breakdown.totalScore.toLocaleString()}`;
+      resEl.classList.add('is-tick-pop');
+    }
+
+    // Update score counter & bar when slammed
+    if (anim.slammed) {
+      const scoreEl = this.gameRoot.querySelector('.score-big');
+      const fillEl = this.gameRoot.querySelector('.score-fill');
+      const pct = Math.min(
+        100,
+        Math.round((anim.displayScore / Math.max(1, this.ctrl.state.targetScore)) * 100)
+      );
+      if (scoreEl) {
+        scoreEl.textContent = anim.displayScore.toLocaleString();
+        scoreEl.classList.add('is-score-slam');
+      }
+      if (fillEl) fillEl.style.width = `${pct}%`;
+    }
+
+    // Highlight active played card on scoring stage
+    this.gameRoot.querySelectorAll('.stage-card').forEach((el) => {
+      const isHit = anim.activeCardId && el.dataset.cardId === anim.activeCardId;
+      el.classList.toggle('is-scoring-pop', Boolean(isHit));
+      const pop = el.querySelector('.score-float-pop');
+      if (pop) {
+        pop.textContent = isHit ? anim.activePopLabel : '';
+        pop.className = `score-float-pop ${isHit ? `is-visible kind-${anim.activePopKind}` : ''}`;
+      }
+    });
+
+    // Highlight active Joker slot
+    this.gameRoot.querySelectorAll('.joker-slot.is-filled').forEach((el) => {
+      const idx = Number(el.dataset.index);
+      const isHit = anim.activeJokerIndex === idx;
+      el.classList.toggle('is-scoring-pop', isHit);
+      const pop = el.querySelector('.joker-float-pop');
+      if (pop) {
+        pop.textContent = isHit ? anim.activePopLabel : '';
+        pop.className = `joker-float-pop ${isHit ? `is-visible kind-${anim.activePopKind}` : ''}`;
+      }
+    });
+  }
+
   render(state, meta = {}) {
-    // Auto-clear transient toast after 3.2s
+    // Auto-clear transient toast after 3.2s + play incoming event SFX
     const newestAlert = state.alerts[0] || null;
     if (newestAlert && newestAlert.id !== this._activeToastId) {
       this._activeToastId = newestAlert.id;
+      if (newestAlert.kind === 'curse') sound.curseIncoming();
+      else if (newestAlert.kind === 'bonus') sound.speedBonus();
       clearTimeout(this._toastTimer);
       this._toastTimer = setTimeout(() => {
         const el = this.gameRoot.querySelector('.alert-toast');
@@ -58,8 +234,24 @@ export class Renderer {
       }, 3200);
     }
 
+    // Screen transition SFX
+    if (state.screen !== this._prevScreen) {
+      if (state.screen === 'CARD_SEND') {
+        sound.blindCleared();
+      } else if (state.screen === 'GAME_OVER') {
+        this._clearAnimTimers();
+        this._animState = null;
+        if (state.gameOver?.won) sound.blindCleared();
+        else sound.suddenDeath();
+      } else if (state.screen === 'TITLE') {
+        this._clearAnimTimers();
+        this._animState = null;
+      }
+      this._prevScreen = state.screen;
+    }
+
     // Fast-path: periodic rival bar progress ticks update ONLY the top rival bar
-    // so interactive cards & buttons are never torn down mid-tap.
+    // so interactive cards, buttons & scoring animations are never torn down mid-action.
     if (meta.rivalOnly && state.screen !== 'TITLE' && state.screen !== 'GAME_OVER') {
       const existingBar = this.gameRoot.querySelector('.rival-bar');
       if (existingBar) {
@@ -384,6 +576,12 @@ export class Renderer {
             >
               ☠️ ${state.activeCurses.length}${state.queuedCurses.length > 0 ? `+${state.queuedCurses.length}` : ''}
             </button>
+            <button
+              id="btn-mute-toggle"
+              class="mini-pill"
+              data-action="toggle-mute"
+              aria-label="${sound.isMuted() ? 'Unmute Sound' : 'Mute Sound'}"
+            >${sound.isMuted() ? '🔇' : '🔊'}</button>
           </div>
         </div>
         <div class="rival-progress-row">
@@ -397,126 +595,167 @@ export class Renderer {
   }
 
   /* ========================================================================
-     2-4. MAIN PLAY SCREEN
+     2-4. MAIN PLAY SCREEN (Portrait vertical stack / Landscape 2-column grid)
      ======================================================================== */
   _renderPlayScreen(state) {
-    const scorePct = Math.min(100, Math.round((state.currentScore / Math.max(1, state.targetScore)) * 100));
+    const anim = this._animState;
+    const shownScore = anim ? anim.displayScore : state.currentScore;
+    const scorePct = Math.min(100, Math.round((shownScore / Math.max(1, state.targetScore)) * 100));
     const isBoss = state.blindIndex === 2;
     const hasTax = state.targetScore > state.baseTarget;
-    const preview = this.ctrl.getSelectedPreview();
+    const preview = anim ? null : this.ctrl.getSelectedPreview();
     const cursedSuits = new Set(this.ctrl.getActiveCursedSuitsForCurrentHand());
     const selCount = state.selectedIds.size;
 
     return `
-      <section class="play-main" aria-label="Tabletop">
-        <!-- Scoreboard & Active Curses -->
-        <div class="scoreboard-panel">
-          <div class="blind-header">
-            <div class="blind-badge ${isBoss ? 'is-boss' : ''}">
-              <span class="ante-tag">ANTE ${state.ante}/${MAX_ANTE}</span>
-              <span>${escapeHtml(state.blindName)}</span>
-            </div>
-            <div class="target-chip">
-              ${hasTax ? `<span class="tax-tag">+TAX</span>` : ''}
-              <span>GOAL</span>
-              <span class="target-num">${state.targetScore.toLocaleString()}</span>
-            </div>
-          </div>
-
-          <div class="score-row">
-            <div class="score-big">${state.currentScore.toLocaleString()}</div>
-            <div class="score-bar-wrap">
-              <div class="score-track">
-                <div class="score-fill" style="width:${scorePct}%"></div>
+      <div class="play-layout">
+        <section class="play-main" aria-label="Tabletop">
+          <div class="play-left-col">
+            <!-- Scoreboard & Active Curses -->
+            <div class="scoreboard-panel">
+              <div class="blind-header">
+                <div class="blind-badge ${isBoss ? 'is-boss' : ''}">
+                  <span class="ante-tag">ANTE ${state.ante}/${MAX_ANTE}</span>
+                  <span>${escapeHtml(state.blindName)}</span>
+                </div>
+                <div class="target-chip">
+                  ${hasTax ? `<span class="tax-tag">+TAX</span>` : ''}
+                  <span>GOAL</span>
+                  <span class="target-num">${state.targetScore.toLocaleString()}</span>
+                </div>
               </div>
-              <div class="score-pct-row">
-                <span>${scorePct}% CLEARED</span>
-                <span>SEED ${escapeHtml(state.seed)}</span>
+
+              <div class="score-row">
+                <div class="score-big">${shownScore.toLocaleString()}</div>
+                <div class="score-bar-wrap">
+                  <div class="score-track">
+                    <div class="score-fill" style="width:${scorePct}%"></div>
+                  </div>
+                  <div class="score-pct-row">
+                    <span>${scorePct}% CLEARED</span>
+                    <span>SEED ${escapeHtml(state.seed)}</span>
+                  </div>
+                </div>
               </div>
+
+              ${this._renderActiveCurseStrip(state)}
+              ${this._renderFormulaBar(state, preview)}
+            </div>
+
+            <!-- Stats Strip -->
+            <div class="stats-strip">
+              <div class="stat-tile">
+                <span class="stat-k">Hands</span>
+                <span class="stat-v c-hands">${state.handsLeft}</span>
+              </div>
+              <div class="stat-tile">
+                <span class="stat-k">Discards</span>
+                <span class="stat-v c-discards">${state.discardsLeft}</span>
+              </div>
+              <div class="stat-tile">
+                <span class="stat-k">Cash</span>
+                <span class="stat-v c-cash">$${state.cash}</span>
+              </div>
+              <button id="btn-view-deck" class="stat-tile is-btn" data-action="open-deck" aria-label="View Deck">
+                <span class="stat-k">Deck</span>
+                <span class="stat-v c-deck">${state.drawPile.length}/${state.deck.length}</span>
+              </button>
             </div>
           </div>
 
-          ${this._renderActiveCurseStrip(state)}
-          ${this._renderFormulaBar(state, preview)}
-        </div>
+          <div class="play-right-col">
+            <!-- 5 Joker Slots -->
+            <div class="joker-tray" aria-label="Active Jokers">
+              ${this._renderJokerSlots(state)}
+            </div>
 
-        <!-- Stats Strip -->
-        <div class="stats-strip">
-          <div class="stat-tile">
-            <span class="stat-k">Hands</span>
-            <span class="stat-v c-hands">${state.handsLeft}</span>
-          </div>
-          <div class="stat-tile">
-            <span class="stat-k">Discards</span>
-            <span class="stat-v c-discards">${state.discardsLeft}</span>
-          </div>
-          <div class="stat-tile">
-            <span class="stat-k">Cash</span>
-            <span class="stat-v c-cash">$${state.cash}</span>
-          </div>
-          <button id="btn-view-deck" class="stat-tile is-btn" data-action="open-deck" aria-label="View Deck">
-            <span class="stat-k">Deck</span>
-            <span class="stat-v c-deck">${state.drawPile.length}/${state.deck.length}</span>
-          </button>
-        </div>
+            ${anim ? this._renderScoringStage(anim) : ''}
 
-        <!-- 5 Joker Slots -->
-        <div class="joker-tray" aria-label="Active Jokers">
-          ${this._renderJokerSlots(state)}
-        </div>
+            <!-- Hand of Cards -->
+            <div class="hand-zone ${anim ? 'is-dimmed' : ''}" aria-label="Your Hand">
+              <div class="hand-meta-row">
+                <span>Tap cards to select (<span class="hand-select-count">${selCount}/${MAX_SELECT}</span>)</span>
+                ${
+                  selCount > 0
+                    ? `<button id="btn-clear-sel" class="clear-sel-btn" data-action="clear-selection">Clear</button>`
+                    : `<span>${state.hand.length} in hand</span>`
+                }
+              </div>
+              <div class="hand-fan">
+                ${state.hand
+                  .map((card, idx) => this._renderHandCard(card, idx, state, cursedSuits))
+                  .join('')}
+              </div>
+            </div>
 
-        <!-- Hand of Cards -->
-        <div class="hand-zone" aria-label="Your Hand">
-          <div class="hand-meta-row">
-            <span>Tap cards to select (<span class="hand-select-count">${selCount}/${MAX_SELECT}</span>)</span>
-            ${
-              selCount > 0
-                ? `<button id="btn-clear-sel" class="clear-sel-btn" data-action="clear-selection">Clear</button>`
-                : `<span>${state.hand.length} in hand</span>`
-            }
+            <!-- Bottom Action Bar -->
+            <footer class="bottom-bar" aria-label="Controls">
+              <div class="action-primary-row">
+                <button
+                  id="btn-play-hand"
+                  class="btn btn-play btn-big-action"
+                  data-action="play-hand"
+                  ${selCount === 0 || state.handsLeft <= 0 || Boolean(anim) ? 'disabled' : ''}
+                >
+                  <span>Play Hand</span>
+                  <span class="btn-sub-label">${selCount > 0 ? `${selCount} card${selCount > 1 ? 's' : ''}` : 'Select 1–5'}</span>
+                </button>
+                <button
+                  id="btn-discard"
+                  class="btn btn-discard btn-big-action"
+                  data-action="discard-hand"
+                  ${selCount === 0 || state.discardsLeft <= 0 || Boolean(anim) ? 'disabled' : ''}
+                >
+                  <span>Discard</span>
+                  <span class="btn-sub-label">${state.discardsLeft} left</span>
+                </button>
+              </div>
+              <div class="action-util-row">
+                <button id="btn-sort-toggle" class="btn btn-ghost btn-util" data-action="toggle-sort">
+                  Sort: ${state.sortMode === 'rank' ? 'Rank' : 'Suit'}
+                </button>
+                <button id="btn-hands-guide" class="btn btn-ghost btn-util" data-action="open-hands">
+                  Hands Lv
+                </button>
+                <button id="btn-menu" class="btn btn-ghost btn-util" data-action="open-menu">
+                  Menu
+                </button>
+              </div>
+            </footer>
           </div>
-          <div class="hand-fan">
-            ${state.hand
-              .map((card, idx) => this._renderHandCard(card, idx, state, cursedSuits))
-              .join('')}
-          </div>
-        </div>
-      </section>
+        </section>
+      </div>
+    `;
+  }
 
-      <!-- Bottom Action Bar -->
-      <footer class="bottom-bar" aria-label="Controls">
-        <div class="action-primary-row">
-          <button
-            id="btn-play-hand"
-            class="btn btn-play btn-big-action"
-            data-action="play-hand"
-            ${selCount === 0 || state.handsLeft <= 0 ? 'disabled' : ''}
-          >
-            <span>Play Hand</span>
-            <span class="btn-sub-label">${selCount > 0 ? `${selCount} card${selCount > 1 ? 's' : ''}` : 'Select 1–5'}</span>
-          </button>
-          <button
-            id="btn-discard"
-            class="btn btn-discard btn-big-action"
-            data-action="discard-hand"
-            ${selCount === 0 || state.discardsLeft <= 0 ? 'disabled' : ''}
-          >
-            <span>Discard</span>
-            <span class="btn-sub-label">${state.discardsLeft} left</span>
-          </button>
+  _renderScoringStage(anim) {
+    const bd = anim.breakdown;
+    return `
+      <div class="scoring-stage" data-action="skip-anim" aria-label="Scoring Hand">
+        <div class="stage-cards-row">
+          ${bd.playedCards
+            .map((card) => {
+              const suitMeta = SUIT_META[card.suit];
+              const enh = card.enhancement ? ENHANCEMENTS[card.enhancement] : null;
+              const isScoring = bd.scoringIds && bd.scoringIds.has(card.id);
+              return `
+                <div
+                  class="playing-card stage-card suit-${card.suit} ${enh ? `enh-${enh.id}` : ''} ${isScoring ? '' : 'is-nonscoring'}"
+                  data-card-id="${escapeHtml(card.id)}"
+                >
+                  <span class="score-float-pop"></span>
+                  <div class="card-corner">
+                    <span class="card-rank">${RANK_LABEL[card.rank]}</span>
+                    <span class="card-suit-sm">${suitMeta.symbol}</span>
+                  </div>
+                  <span class="card-center-suit" aria-hidden="true">${suitMeta.symbol}</span>
+                </div>
+              `;
+            })
+            .join('')}
         </div>
-        <div class="action-util-row">
-          <button id="btn-sort-toggle" class="btn btn-ghost btn-util" data-action="toggle-sort">
-            Sort: ${state.sortMode === 'rank' ? 'Rank' : 'Suit'}
-          </button>
-          <button id="btn-hands-guide" class="btn btn-ghost btn-util" data-action="open-hands">
-            Hands Lv
-          </button>
-          <button id="btn-menu" class="btn btn-ghost btn-util" data-action="open-menu">
-            Menu
-          </button>
-        </div>
-      </footer>
+        <div class="stage-skip-hint">Tap anywhere to fast-forward</div>
+      </div>
     `;
   }
 
@@ -548,6 +787,26 @@ export class Renderer {
   }
 
   _renderFormulaBar(state, preview) {
+    const anim = this._animState;
+    if (anim) {
+      const bd = anim.breakdown;
+      return `
+        <div class="formula-bar is-scoring-live">
+          <div class="formula-hand">
+            <span class="formula-name">${escapeHtml(bd.shortName)}</span>
+            <span class="formula-lvl">Lv.${bd.level}</span>
+            ${bd.cashLost > 0 ? `<span class="tax-tag">-$${bd.cashLost}</span>` : ''}
+          </div>
+          <div class="formula-math">
+            <span class="chip-box">${anim.liveChips}</span>
+            <span class="math-x">×</span>
+            <span class="mult-box">${anim.liveMult}</span>
+            <span class="math-result">${anim.slammed ? `=${bd.totalScore.toLocaleString()}` : ''}</span>
+          </div>
+        </div>
+      `;
+    }
+
     if (preview) {
       return `
         <div class="formula-bar">
@@ -612,6 +871,7 @@ export class Renderer {
           data-index="${i}"
           aria-label="${escapeHtml(joker.name)}"
         >
+          <span class="joker-float-pop"></span>
           <span class="joker-icon">${joker.icon}</span>
           <span class="joker-name">${escapeHtml(joker.name)}</span>
           <span class="joker-badge">${escapeHtml(joker.badge)}</span>
@@ -767,117 +1027,123 @@ export class Renderer {
           </div>
         </div>
 
-        <!-- Owned Jokers (tap to inspect / sell) -->
-        <div class="joker-tray" aria-label="Your Jokers">
-          ${this._renderJokerSlots(state)}
-        </div>
-
-        <!-- Slot 1 & 2: Jokers -->
-        <div class="shop-section">
-          <div class="shop-section-head">
-            <span>Jokers (${state.jokers.length}/${MAX_JOKERS})</span>
-            <span>Tap owned Joker above to sell</span>
-          </div>
-          <div class="shop-jokers-grid">
-            ${shop.jokers
-              .map((slot, idx) => {
-                const canAfford = state.cash >= slot.cost;
-                const disabled = slot.sold || !canAfford || jokersFull;
-                return `
-                  <button
-                    id="shop-joker-${idx}"
-                    class="shop-item-card ${slot.sold ? 'is-sold' : ''}"
-                    data-action="buy-joker"
-                    data-index="${idx}"
-                    ${disabled ? 'disabled' : ''}
-                  >
-                    <div class="shop-item-top">
-                      <span class="shop-item-name">${slot.joker.icon} ${escapeHtml(slot.joker.name)}</span>
-                      <span class="shop-price ${!canAfford ? 'cant-afford' : ''}">$${slot.cost}</span>
-                    </div>
-                    <div class="shop-item-desc">${escapeHtml(slot.joker.description)}</div>
-                    <div class="shop-buy-bar">
-                      ${slot.sold ? 'Sold' : jokersFull ? 'Slots Full' : canAfford ? 'Buy Joker' : 'Need Cash'}
-                    </div>
-                  </button>
-                `;
-              })
-              .join('')}
-          </div>
-        </div>
-
-        <!-- Upgrade Slot (Planet or Card Forge) -->
-        <div class="shop-section">
-          <div class="shop-section-head">
-            <span>Upgrade Slot</span>
-            <span>${shop.upgradeItem.kind === 'planet' ? 'Planet Level-Up' : 'Deck Card Forge'}</span>
-          </div>
-          <button
-            id="shop-upgrade-btn"
-            class="shop-upgrade-row ${shop.upgradeItem.sold ? 'is-sold' : ''}"
-            data-action="buy-upgrade"
-            ${shop.upgradeItem.sold || state.cash < shop.upgradeItem.cost ? 'disabled' : ''}
-          >
-            <div>
-              <div class="shop-item-name">
-                ${shop.upgradeItem.kind === 'planet' ? '🪐' : '✨'} ${escapeHtml(shop.upgradeItem.title)}
-              </div>
-              <div class="shop-item-desc">${escapeHtml(shop.upgradeItem.description)}</div>
+        <div class="shop-body">
+          <div class="shop-left-col">
+            <!-- Owned Jokers (tap to inspect / reorder / sell) -->
+            <div class="joker-tray" aria-label="Your Jokers">
+              ${this._renderJokerSlots(state)}
             </div>
-            <span class="shop-price ${state.cash < shop.upgradeItem.cost ? 'cant-afford' : ''}">
-              ${shop.upgradeItem.sold ? 'SOLD' : `$${shop.upgradeItem.cost}`}
-            </span>
-          </button>
-        </div>
 
-        <!-- Dedicated 3rd Slot: Tiered Curse Packs -->
-        <div class="shop-section">
-          <div class="shop-section-head">
-            <span>☠️ Curse Packs (Send to Rival)</span>
-            ${
-              surge > 0
-                ? `<span class="surge-pill">Anti-Spam +$${surge}</span>`
-                : `<span>+$2 per pack / Ante</span>`
-            }
+            <!-- Slot 1 & 2: Jokers -->
+            <div class="shop-section">
+              <div class="shop-section-head">
+                <span>Jokers (${state.jokers.length}/${MAX_JOKERS})</span>
+                <span>Tap Joker above to reorder/sell</span>
+              </div>
+              <div class="shop-jokers-grid">
+                ${shop.jokers
+                  .map((slot, idx) => {
+                    const canAfford = state.cash >= slot.cost;
+                    const disabled = slot.sold || !canAfford || jokersFull;
+                    return `
+                      <button
+                        id="shop-joker-${idx}"
+                        class="shop-item-card ${slot.sold ? 'is-sold' : ''}"
+                        data-action="buy-joker"
+                        data-index="${idx}"
+                        ${disabled ? 'disabled' : ''}
+                      >
+                        <div class="shop-item-top">
+                          <span class="shop-item-name">${slot.joker.icon} ${escapeHtml(slot.joker.name)}</span>
+                          <span class="shop-price ${!canAfford ? 'cant-afford' : ''}">$${slot.cost}</span>
+                        </div>
+                        <div class="shop-item-desc">${escapeHtml(slot.joker.description)}</div>
+                        <div class="shop-buy-bar">
+                          ${slot.sold ? 'Sold' : jokersFull ? 'Slots Full' : canAfford ? 'Buy Joker' : 'Need Cash'}
+                        </div>
+                      </button>
+                    `;
+                  })
+                  .join('')}
+              </div>
+            </div>
           </div>
-          <div class="curse-packs-grid">
-            ${CURSE_PACK_TIERS.map((tier) => {
-              const price = this.ctrl.getCursePackTierPrice(tier.id);
-              const canAfford = state.cash >= price;
-              return `
-                <button
-                  id="curse-pack-${tier.id}"
-                  class="curse-pack-btn"
-                  data-action="buy-curse-pack"
-                  data-tier="${tier.id}"
-                  ${canAfford ? '' : 'disabled'}
-                >
-                  <span class="curse-pack-tier">${escapeHtml(tier.shortName)}</span>
-                  <span class="curse-pack-tagline">${escapeHtml(tier.tagline)}</span>
-                  <span class="curse-pack-price">$${price}</span>
-                </button>
-              `;
-            }).join('')}
-          </div>
-        </div>
 
-        <!-- Footer: Reroll + Next Blind -->
-        <div class="shop-footer-row">
-          <button
-            id="btn-shop-reroll"
-            class="btn btn-ghost btn-shop-foot"
-            data-action="reroll-shop"
-            ${state.cash < SHOP_REROLL_COST ? 'disabled' : ''}
-          >
-            Reroll $${SHOP_REROLL_COST}
-          </button>
-          <button
-            id="btn-next-blind"
-            class="btn btn-emerald btn-shop-foot"
-            data-action="next-blind"
-          >
-            Next Blind →
-          </button>
+          <div class="shop-right-col">
+            <!-- Upgrade Slot (Planet or Card Forge) -->
+            <div class="shop-section">
+              <div class="shop-section-head">
+                <span>Upgrade Slot</span>
+                <span>${shop.upgradeItem.kind === 'planet' ? 'Planet Level-Up' : 'Deck Card Forge'}</span>
+              </div>
+              <button
+                id="shop-upgrade-btn"
+                class="shop-upgrade-row ${shop.upgradeItem.sold ? 'is-sold' : ''}"
+                data-action="buy-upgrade"
+                ${shop.upgradeItem.sold || state.cash < shop.upgradeItem.cost ? 'disabled' : ''}
+              >
+                <div>
+                  <div class="shop-item-name">
+                    ${shop.upgradeItem.kind === 'planet' ? '🪐' : '✨'} ${escapeHtml(shop.upgradeItem.title)}
+                  </div>
+                  <div class="shop-item-desc">${escapeHtml(shop.upgradeItem.description)}</div>
+                </div>
+                <span class="shop-price ${state.cash < shop.upgradeItem.cost ? 'cant-afford' : ''}">
+                  ${shop.upgradeItem.sold ? 'SOLD' : `$${shop.upgradeItem.cost}`}
+                </span>
+              </button>
+            </div>
+
+            <!-- Dedicated 3rd Slot: Tiered Curse Packs -->
+            <div class="shop-section">
+              <div class="shop-section-head">
+                <span>☠️ Curse Packs (Send to Rival)</span>
+                ${
+                  surge > 0
+                    ? `<span class="surge-pill">Anti-Spam +$${surge}</span>`
+                    : `<span>+$2 per pack / Ante</span>`
+                }
+              </div>
+              <div class="curse-packs-grid">
+                ${CURSE_PACK_TIERS.map((tier) => {
+                  const price = this.ctrl.getCursePackTierPrice(tier.id);
+                  const canAfford = state.cash >= price;
+                  return `
+                    <button
+                      id="curse-pack-${tier.id}"
+                      class="curse-pack-btn"
+                      data-action="buy-curse-pack"
+                      data-tier="${tier.id}"
+                      ${canAfford ? '' : 'disabled'}
+                    >
+                      <span class="curse-pack-tier">${escapeHtml(tier.shortName)}</span>
+                      <span class="curse-pack-tagline">${escapeHtml(tier.tagline)}</span>
+                      <span class="curse-pack-price">$${price}</span>
+                    </button>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+
+            <!-- Footer: Reroll + Next Blind -->
+            <div class="shop-footer-row">
+              <button
+                id="btn-shop-reroll"
+                class="btn btn-ghost btn-shop-foot"
+                data-action="reroll-shop"
+                ${state.cash < SHOP_REROLL_COST ? 'disabled' : ''}
+              >
+                Reroll $${SHOP_REROLL_COST}
+              </button>
+              <button
+                id="btn-next-blind"
+                class="btn btn-emerald btn-shop-foot"
+                data-action="next-blind"
+              >
+                Next Blind →
+              </button>
+            </div>
+          </div>
         </div>
       </section>
     `;
@@ -897,50 +1163,54 @@ export class Renderer {
 
     return `
       <section class="gameover-screen" aria-label="Match Result">
-        <div class="gameover-banner ${go.won ? '' : 'is-loss'}">
-          <div class="gameover-kicker">${go.won ? 'RACE VICTORY' : 'SUDDEN DEATH'}</div>
-          <h1 class="gameover-title">${go.won ? 'YOU WIN!' : 'DEFEATED'}</h1>
-          <p class="gameover-reason">${escapeHtml(go.reason)}</p>
-        </div>
+        <div class="go-left-col">
+          <div class="gameover-banner ${go.won ? '' : 'is-loss'}">
+            <div class="gameover-kicker">${go.won ? 'RACE VICTORY' : 'SUDDEN DEATH'}</div>
+            <h1 class="gameover-title">${go.won ? 'YOU WIN!' : 'DEFEATED'}</h1>
+            <p class="gameover-reason">${escapeHtml(go.reason)}</p>
+          </div>
 
-        <div class="gameover-stats">
-          <div class="go-stat">
-            <div class="go-stat-label">Reached</div>
-            <div class="go-stat-val">Ante ${state.ante} · ${escapeHtml(state.blindShortName)}</div>
-          </div>
-          <div class="go-stat">
-            <div class="go-stat-label">Race Time</div>
-            <div class="go-stat-val">${mins}:${secs}</div>
-          </div>
-          <div class="go-stat">
-            <div class="go-stat-label">Best Hand</div>
-            <div class="go-stat-val">${state.stats.bestHandScore.toLocaleString()}</div>
-          </div>
-          <div class="go-stat">
-            <div class="go-stat-label">Speed Bonuses</div>
-            <div class="go-stat-val">${state.stats.speedBonusesWon} (+$${state.stats.speedBonusesWon * 3})</div>
-          </div>
-          <div class="go-stat">
-            <div class="go-stat-label">Cards Sent / Recv</div>
-            <div class="go-stat-val">${state.stats.cardsSent} / ${state.stats.cardsReceived}</div>
-          </div>
-          <div class="go-stat">
-            <div class="go-stat-label">Curses Sent</div>
-            <div class="go-stat-val">${state.stats.cursesSent}</div>
+          <div class="title-cta-wrap">
+            <button id="btn-rematch" class="btn btn-gold btn-start" data-action="rematch">
+              ${
+                state.mode === 'p2p'
+                  ? 'Live Rematch (New Seed)'
+                  : `Rematch (Same Seed: ${escapeHtml(state.seed)})`
+              }
+            </button>
+            <button id="btn-new-seed" class="btn btn-ghost btn-phase" data-action="back-title">
+              ${state.mode === 'p2p' ? 'Leave Room & Back to Start' : 'New Seed / Change Mode'}
+            </button>
           </div>
         </div>
 
-        <div class="title-cta-wrap">
-          <button id="btn-rematch" class="btn btn-gold btn-start" data-action="rematch">
-            ${
-              state.mode === 'p2p'
-                ? 'Live Rematch (New Seed)'
-                : `Rematch (Same Seed: ${escapeHtml(state.seed)})`
-            }
-          </button>
-          <button id="btn-new-seed" class="btn btn-ghost btn-phase" data-action="back-title">
-            ${state.mode === 'p2p' ? 'Leave Room & Back to Start' : 'New Seed / Change Mode'}
-          </button>
+        <div class="go-right-col">
+          <div class="gameover-stats">
+            <div class="go-stat">
+              <div class="go-stat-label">Reached</div>
+              <div class="go-stat-val">Ante ${state.ante} · ${escapeHtml(state.blindShortName)}</div>
+            </div>
+            <div class="go-stat">
+              <div class="go-stat-label">Race Time</div>
+              <div class="go-stat-val">${mins}:${secs}</div>
+            </div>
+            <div class="go-stat">
+              <div class="go-stat-label">Best Hand</div>
+              <div class="go-stat-val">${state.stats.bestHandScore.toLocaleString()}</div>
+            </div>
+            <div class="go-stat">
+              <div class="go-stat-label">Speed Bonuses</div>
+              <div class="go-stat-val">${state.stats.speedBonusesWon} (+$${state.stats.speedBonusesWon * 3})</div>
+            </div>
+            <div class="go-stat">
+              <div class="go-stat-label">Cards Sent / Recv</div>
+              <div class="go-stat-val">${state.stats.cardsSent} / ${state.stats.cardsReceived}</div>
+            </div>
+            <div class="go-stat">
+              <div class="go-stat-label">Curses Sent</div>
+              <div class="go-stat-val">${state.stats.cursesSent}</div>
+            </div>
+          </div>
         </div>
       </section>
     `;
@@ -1078,12 +1348,14 @@ export class Renderer {
         state.screen === 'PLAYING' &&
         state.handsPlayedThisBlind === 0 &&
         state.jammedJokerIndex === idx;
+      const canLeft = idx > 0;
+      const canRight = idx < state.jokers.length - 1;
 
       this.modalRoot.innerHTML = `
         <div class="sheet-backdrop" data-action="close-modal">
           <div class="sheet-card" data-stop-prop="1" role="dialog" aria-label="${escapeHtml(joker.name)}">
             <div class="sheet-head">
-              <h3 class="sheet-title">${joker.icon} ${escapeHtml(joker.name)}</h3>
+              <h3 class="sheet-title">${joker.icon} ${escapeHtml(joker.name)} (Slot ${idx + 1})</h3>
               <button class="sheet-close" data-action="close-modal" aria-label="Close">✕</button>
             </div>
             <div class="rule-chip">
@@ -1091,6 +1363,20 @@ export class Renderer {
               ${escapeHtml(joker.description)}
               ${isJammed ? '<br><br>🔒 Currently disabled on Hand 1 by Jammed Slot curse.' : ''}
             </div>
+            ${
+              state.jokers.length > 1
+                ? `
+              <div class="p2p-btn-row">
+                <button id="btn-joker-left" class="btn btn-ghost btn-util" style="height:44px;" data-action="move-joker" data-index="${idx}" data-delta="-1" ${canLeft ? '' : 'disabled'}>
+                  ◀ Move Left
+                </button>
+                <button id="btn-joker-right" class="btn btn-ghost btn-util" style="height:44px;" data-action="move-joker" data-index="${idx}" data-delta="1" ${canRight ? '' : 'disabled'}>
+                  Move Right ▶
+                </button>
+              </div>
+            `
+                : ''
+            }
             <div class="phase-footer-actions">
               <button class="btn btn-discard btn-shop-foot" data-action="sell-joker" data-index="${idx}">
                 Sell +$${sellVal}
@@ -1347,6 +1633,15 @@ export class Renderer {
      ======================================================================== */
   _bindDelegatedEvents() {
     const handleClick = (e) => {
+      // Tap anywhere during scoring animation to fast-forward instantly
+      if (this._animState) {
+        const muteTap = e.target.closest('[data-action="toggle-mute"]');
+        if (!muteTap) {
+          this._finishScoringAnimation();
+          return;
+        }
+      }
+
       const target = e.target.closest('[data-action]');
       if (!target) return;
 
@@ -1358,23 +1653,35 @@ export class Renderer {
       const action = target.dataset.action;
 
       switch (action) {
+        case 'toggle-mute':
+          sound.toggleMute();
+          this.render(this.ctrl.state, { rivalOnly: true });
+          break;
+        case 'skip-anim':
+          this._finishScoringAnimation();
+          break;
         case 'set-mode':
+          sound.cardSelect();
           this._copiedInvite = false;
           this.ctrl.setMode(target.dataset.mode);
           break;
         case 'random-seed':
+          sound.cardSelect();
           this.ctrl.randomizeSeed();
           break;
         case 'set-speed':
+          sound.cardSelect();
           this.ctrl.setBotSpeed(target.dataset.speed);
           break;
         case 'start-match': {
+          sound.cardSelect();
           const inp = this.gameRoot.querySelector('#seed-input');
           const seedVal = inp ? inp.value : this.ctrl.state.seed;
           this.ctrl.startMatch(seedVal, this.ctrl.state.botSpeed);
           break;
         }
         case 'host-p2p': {
+          sound.cardSelect();
           const inp = this.gameRoot.querySelector('#seed-input');
           const codeVal = inp ? inp.value : this.ctrl.state.seed;
           this._copiedInvite = false;
@@ -1382,6 +1689,7 @@ export class Renderer {
           break;
         }
         case 'join-p2p': {
+          sound.cardSelect();
           const inp = this.gameRoot.querySelector('#seed-input');
           const codeVal = inp ? inp.value : this.ctrl.state.seed;
           this.ctrl.joinP2PRoom(codeVal);
@@ -1392,68 +1700,114 @@ export class Renderer {
           this.ctrl.cancelP2PLobby();
           break;
         case 'copy-invite':
+          sound.cardSelect();
           this._shareOrCopyInvite();
           break;
-        case 'toggle-card':
-          this.ctrl.toggleCardSelect(target.dataset.cardId);
+        case 'toggle-card': {
+          const cid = target.dataset.cardId;
+          const wasSelected = this.ctrl.state.selectedIds.has(cid);
+          this.ctrl.toggleCardSelect(cid);
+          const nowSelected = this.ctrl.state.selectedIds.has(cid);
+          if (nowSelected && !wasSelected) sound.cardSelect();
+          else if (!nowSelected && wasSelected) sound.cardDeselect();
           break;
+        }
         case 'clear-selection':
+          sound.cardDeselect();
           this.ctrl.state.selectedIds.clear();
           this.render(this.ctrl.state);
           break;
-        case 'play-hand':
-          this.ctrl.playSelectedHand();
+        case 'play-hand': {
+          const bd = this.ctrl.playSelectedHand({ deferTransition: true });
+          if (bd) {
+            this._startScoringAnimation(bd);
+          }
           break;
+        }
         case 'discard-hand':
-          this.ctrl.discardSelected();
+          if (this.ctrl.discardSelected()) {
+            sound.discard();
+          }
           break;
         case 'toggle-sort':
+          sound.cardSelect();
           this.ctrl.toggleSortMode();
           break;
         case 'select-send-card':
+          sound.cardSelect();
           this.ctrl.selectCardToSend(target.dataset.cardId);
           break;
         case 'confirm-send':
+          sound.cardSent();
           this.ctrl.confirmCardSend();
           break;
         case 'skip-send':
+          sound.cardDeselect();
           this.ctrl.skipCardSend();
           break;
         case 'buy-joker':
-          this.ctrl.buyShopJoker(Number(target.dataset.index));
+          if (this.ctrl.buyShopJoker(Number(target.dataset.index))) {
+            sound.shopBuy();
+          }
           break;
+        case 'move-joker': {
+          const idx = Number(target.dataset.index);
+          const delta = Number(target.dataset.delta);
+          if (this.ctrl.moveJoker(idx, delta)) {
+            sound.cardSelect();
+            this.uiModal = { type: 'joker', index: idx + delta };
+            this._renderModal(this.ctrl.state);
+          }
+          break;
+        }
         case 'sell-joker':
           this.uiModal = null;
-          this.ctrl.sellJoker(Number(target.dataset.index));
+          if (this.ctrl.sellJoker(Number(target.dataset.index))) {
+            sound.shopBuy();
+          }
           break;
         case 'buy-upgrade':
-          this.ctrl.buyShopUpgrade();
+          if (this.ctrl.buyShopUpgrade()) {
+            sound.shopBuy();
+          }
           break;
         case 'apply-upgrade':
-          this.ctrl.applyCardUpgrade(target.dataset.cardId);
+          if (this.ctrl.applyCardUpgrade(target.dataset.cardId)) {
+            sound.shopBuy();
+          }
           break;
         case 'cancel-upgrade':
           this.ctrl.cancelCardUpgrade();
           break;
         case 'buy-curse-pack':
-          this.ctrl.buyCursePack(target.dataset.tier);
+          if (this.ctrl.buyCursePack(target.dataset.tier)) {
+            sound.shopBuy();
+          }
           break;
         case 'toggle-curse-opt':
+          sound.cardSelect();
           this.ctrl.toggleCurseOption(target.dataset.curseId);
           break;
         case 'pick-curse-suit':
+          sound.cardSelect();
           this.ctrl.setCursedSuitChoice(target.dataset.suit);
           break;
         case 'confirm-curse-send':
-          this.ctrl.confirmCursePackSend();
+          if (this.ctrl.confirmCursePackSend()) {
+            sound.cardSent();
+          }
           break;
         case 'reroll-shop':
-          this.ctrl.rerollShop();
+          if (this.ctrl.rerollShop()) {
+            sound.discard();
+          }
           break;
         case 'next-blind':
+          sound.cardSelect();
           this.ctrl.leaveShopToNextBlind();
           break;
         case 'inspect-joker':
+          sound.cardSelect();
           this.uiModal = { type: 'joker', index: Number(target.dataset.index) };
           this._renderModal(this.ctrl.state);
           break;
@@ -1484,10 +1838,13 @@ export class Renderer {
           }
           break;
         case 'rematch':
+          sound.cardSelect();
           this.uiModal = null;
           this.ctrl.requestRematch();
           break;
         case 'back-title':
+          this._clearAnimTimers();
+          this._animState = null;
           this.uiModal = null;
           this.ctrl.returnToTitle();
           break;
