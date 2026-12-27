@@ -477,6 +477,18 @@ test('Phase 3: moveJoker reorders +Mult before xMult and tracks jammedJokerIndex
     playedHandTypesThisBlind: [],
   });
   assert.equal(after.totalScore, 540);
+
+  // Direct drag across multiple slots (0 -> 3) preserves jammedJokerIndex on Cavendish
+  ctrl.state.jokers = [
+    getJokerById('joker_classic'),
+    getJokerById('jolly_pair'),
+    getJokerById('banner'),
+    getJokerById('cavendish'),
+  ];
+  ctrl.state.jammedJokerIndex = 3; // Cavendish
+  assert.equal(ctrl.reorderJoker(3, 0), true);
+  assert.equal(ctrl.state.jokers[0].id, 'cavendish');
+  assert.equal(ctrl.state.jammedJokerIndex, 0);
 });
 
 test('Phase 3: deferred scoring animation locks input and transitions cleanly on finishScoringAnimation()', () => {

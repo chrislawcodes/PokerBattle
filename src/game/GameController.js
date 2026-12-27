@@ -918,26 +918,26 @@ export class GameController {
   }
 
   moveJoker(jokerIndex, delta) {
+    return this.reorderJoker(jokerIndex, jokerIndex + delta);
+  }
+
+  reorderJoker(fromIndex, toIndex) {
     if (this.state.screen !== 'SHOP' && this.state.screen !== 'PLAYING') return false;
-    const target = jokerIndex + delta;
-    if (
-      jokerIndex < 0 ||
-      jokerIndex >= this.state.jokers.length ||
-      target < 0 ||
-      target >= this.state.jokers.length
-    ) {
+    const len = this.state.jokers.length;
+    if (fromIndex < 0 || fromIndex >= len || toIndex < 0 || toIndex >= len || fromIndex === toIndex) {
       return false;
     }
-    const tmp = this.state.jokers[jokerIndex];
-    this.state.jokers[jokerIndex] = this.state.jokers[target];
-    this.state.jokers[target] = tmp;
 
-    // Keep Jammed Slot tracking the same physical Joker if active
-    if (this.state.jammedJokerIndex === jokerIndex) {
-      this.state.jammedJokerIndex = target;
-    } else if (this.state.jammedJokerIndex === target) {
-      this.state.jammedJokerIndex = jokerIndex;
+    const jammedJoker =
+      this.state.jammedJokerIndex >= 0 ? this.state.jokers[this.state.jammedJokerIndex] : null;
+
+    const [moved] = this.state.jokers.splice(fromIndex, 1);
+    this.state.jokers.splice(toIndex, 0, moved);
+
+    if (jammedJoker) {
+      this.state.jammedJokerIndex = this.state.jokers.indexOf(jammedJoker);
     }
+
     this._notify();
     return true;
   }

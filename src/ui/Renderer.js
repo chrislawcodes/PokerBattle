@@ -44,15 +44,58 @@ export class Renderer {
     this._activeToastId = null;
     this._toastTimer = null;
     this._prevScreen = null;
+    this._prevBlindKey = null;
+    this._prevHandIds = new Set();
+    this._freshCardStagger = new Map();
+    this._justBoughtJokerId = null;
+    this._isActionTransition = false;
+    this._suppressNextClick = false;
     this._animState = null;
     this._animTimers = [];
 
     this._bindDelegatedEvents();
+    this._bindJokerDrag();
   }
 
   _clearAnimTimers() {
     for (const id of this._animTimers) clearTimeout(id);
     this._animTimers = [];
+  }
+
+  _captureRects(selector, keyAttr) {
+    const map = new Map();
+    this.gameRoot.querySelectorAll(selector).forEach((el) => {
+      const key = el.getAttribute(keyAttr);
+      if (key) map.set(key, el.getBoundingClientRect());
+    });
+    return map;
+  }
+
+  _playFlip(selector, keyAttr, firstRects, duration = 220) {
+    if (!firstRects || firstRects.size === 0) return;
+    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      return;
+    }
+    this.gameRoot.querySelectorAll(selector).forEach((el) => {
+      const key = el.getAttribute(keyAttr);
+      const first = key ? firstRects.get(key) : null;
+      if (!first || typeof el.animate !== 'function') return;
+      const last = el.getBoundingClientRect();
+      const dx = first.left - last.left;
+      const dy = first.top - last.top;
+      if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
+      const targetTransform = el.style.transform || '';
+      el.animate(
+        [
+          { transform: `translate3d(${dx}px, ${dy}px, 0) ${targetTransform}`.trim() },
+          { transform: targetTransform || 'translate3d(0, 0, 0)' },
+        ],
+        {
+          duration,
+          easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+        }
+      );
+    });
   }
 
   _startScoringAnimation(breakdown) {
@@ -73,12 +116,13 @@ export class Renderer {
       activePopLabel: '',
       activePopKind: 'chips',
       slammed: false,
+      sweeping: false,
       isBig:
         breakdown.totalScore >= Math.max(250, this.ctrl.state.targetScore * 0.35) ||
         breakdown.totalScore >= 1000,
     };
 
-    // Initial stage render (shows played cards immediately on the felt)
+    // Initial stage render (launches played cards upward onto the felt)
     this.render(this.ctrl.state);
 
     // Keep total animation snappy (~0.55s–0.85s max) so 2P race speed stays crisp
@@ -112,12 +156,12 @@ export class Renderer {
         }
 
         this._patchScoringAnimDom();
-      }, 70 + idx * stepMs);
+      }, 110 + idx * stepMs);
       this._animTimers.push(t);
     });
 
     // Slam total score into counter
-    const slamAt = 90 + events.length * stepMs;
+    const slamAt = 130 + events.length * stepMs;
     this._animTimers.push(
       setTimeout(() => {
         if (!this._animState) return;
@@ -141,11 +185,21 @@ export class Renderer {
       }, slamAt)
     );
 
+    // Sweep played cards smoothly off to discard pile right before dealing replacements
+    this._animTimers.push(
+      setTimeout(() => {
+        if (!this._animState) return;
+        this._animState.sweeping = true;
+        const row = this.gameRoot.querySelector('.stage-cards-row');
+        if (row) row.classList.add('is-sweeping-out');
+      }, slamAt + 145)
+    );
+
     // Finish animation and execute pending Blind outcome (redraw / Card Send / Sudden Death)
     this._animTimers.push(
       setTimeout(() => {
         this._finishScoringAnimation();
-      }, slamAt + 250)
+      }, slamAt + 310)
     );
   }
 
@@ -234,8 +288,12 @@ export class Renderer {
       }, 3200);
     }
 
-    // Screen transition SFX
-    if (state.screen !== this._prevScreen) {
+    // Screen transition SFX & reset hand deal tracking on screen/blind changes
+    const blindKey = `${state.seed}_${state.ante}_${state.blindIndex}`;
+    if (state.screen !== this._prevScreen || (state.screen === 'PLAYING' && blindKey !== this._prevBlindKey)) {
+      if (state.screen !== 'PLAYING' || blindKey !== this._prevBlindKey) {
+        this._prevHandIds = new Set();
+      }
       if (state.screen === 'CARD_SEND') {
         sound.blindCleared();
       } else if (state.screen === 'GAME_OVER') {
@@ -248,10 +306,11 @@ export class Renderer {
         this._animState = null;
       }
       this._prevScreen = state.screen;
+      this._prevBlindKey = blindKey;
     }
 
     // Fast-path: periodic rival bar progress ticks update ONLY the top rival bar
-    // so interactive cards, buttons & scoring animations are never torn down mid-action.
+    // so interactive cards, buttons, drag gestures & scoring animations are never torn down.
     if (meta.rivalOnly && state.screen !== 'TITLE' && state.screen !== 'GAME_OVER') {
       const existingBar = this.gameRoot.querySelector('.rival-bar');
       if (existingBar) {
@@ -263,6 +322,18 @@ export class Renderer {
           return;
         }
       }
+    }
+
+    // Identify newly dealt cards for staggered deal-in animation
+    this._freshCardStagger = new Map();
+    if (state.screen === 'PLAYING' && !this._animState) {
+      let freshIdx = 0;
+      for (const card of state.hand) {
+        if (!this._prevHandIds.has(card.id)) {
+          this._freshCardStagger.set(card.id, freshIdx++);
+        }
+      }
+      this._prevHandIds = new Set(state.hand.map((c) => c.id));
     }
 
     if (state.screen === 'TITLE') {
@@ -289,6 +360,7 @@ export class Renderer {
       this.gameRoot.innerHTML = this._renderGameOver(state);
     }
 
+    this._justBoughtJokerId = null;
     this._renderModal(state);
   }
 
@@ -732,15 +804,16 @@ export class Renderer {
     const bd = anim.breakdown;
     return `
       <div class="scoring-stage" data-action="skip-anim" aria-label="Scoring Hand">
-        <div class="stage-cards-row">
+        <div class="stage-cards-row ${anim.sweeping ? 'is-sweeping-out' : ''}">
           ${bd.playedCards
-            .map((card) => {
+            .map((card, i) => {
               const suitMeta = SUIT_META[card.suit];
               const enh = card.enhancement ? ENHANCEMENTS[card.enhancement] : null;
               const isScoring = bd.scoringIds && bd.scoringIds.has(card.id);
               return `
                 <div
                   class="playing-card stage-card suit-${card.suit} ${enh ? `enh-${enh.id}` : ''} ${isScoring ? '' : 'is-nonscoring'}"
+                  style="--stage-delay:${i * 36}ms;"
                   data-card-id="${escapeHtml(card.id)}"
                 >
                   <span class="score-float-pop"></span>
@@ -856,19 +929,22 @@ export class Renderer {
     for (let i = 0; i < MAX_JOKERS; i++) {
       const joker = state.jokers[i];
       if (!joker) {
-        slots.push(`<div class="joker-slot is-empty">Joker ${i + 1}</div>`);
+        slots.push(`<div class="joker-slot is-empty" data-slot-index="${i}">Joker ${i + 1}</div>`);
         continue;
       }
       const isJammed =
         state.screen === 'PLAYING' &&
         state.handsPlayedThisBlind === 0 &&
         state.jammedJokerIndex === i;
+      const isNew = this._justBoughtJokerId && this._justBoughtJokerId === joker.id;
       slots.push(`
         <button
           id="joker-slot-${i}"
-          class="joker-slot is-filled rarity-${joker.rarity} ${isJammed ? 'is-jammed' : ''}"
+          class="joker-slot is-filled rarity-${joker.rarity} ${isJammed ? 'is-jammed' : ''} ${isNew ? 'is-joker-enter' : ''}"
+          style="--joker-idle-delay:${(i * 0.42).toFixed(2)}s;"
           data-action="inspect-joker"
           data-index="${i}"
+          data-joker-id="${escapeHtml(joker.id)}"
           aria-label="${escapeHtml(joker.name)}"
         >
           <span class="joker-float-pop"></span>
@@ -895,12 +971,20 @@ export class Renderer {
     const rot = (offset * 1.45).toFixed(1);
     const archY = Math.round(Math.abs(offset) * Math.abs(offset) * 0.85);
     const baseTransform = `translateY(${archY}px) rotate(${rot}deg)`;
+    const dealOrder = this._freshCardStagger.has(card.id)
+      ? this._freshCardStagger.get(card.id)
+      : -1;
+    const dealClass = dealOrder >= 0 ? 'is-dealing' : '';
+    const dealStyle =
+      dealOrder >= 0
+        ? `--base-transform:${baseTransform}; --deal-delay:${dealOrder * 34}ms;`
+        : `--base-transform:${baseTransform};`;
 
     if (isFaceDown) {
       return `
         <button
-          class="playing-card is-facedown ${isSelected ? 'is-selected' : ''}"
-          style="transform:${baseTransform}; z-index:${idx + 1};"
+          class="playing-card is-facedown ${isSelected ? 'is-selected' : ''} ${dealClass}"
+          style="transform:${baseTransform}; z-index:${idx + 1}; ${dealStyle}"
           data-action="toggle-card"
           data-card-id="${escapeHtml(card.id)}"
           aria-label="Face-down card"
@@ -917,8 +1001,8 @@ export class Renderer {
 
     return `
       <button
-        class="playing-card suit-${card.suit} ${enh ? `enh-${enh.id}` : ''} ${isSelected ? 'is-selected' : ''} ${isCursed ? 'is-cursed-suit' : ''}"
-        style="transform:${baseTransform}; z-index:${idx + 1};"
+        class="playing-card suit-${card.suit} ${enh ? `enh-${enh.id}` : ''} ${isSelected ? 'is-selected' : ''} ${isCursed ? 'is-cursed-suit' : ''} ${dealClass}"
+        style="transform:${baseTransform}; z-index:${idx + 1}; ${dealStyle}"
         data-action="toggle-card"
         data-card-id="${escapeHtml(card.id)}"
         aria-label="${RANK_LABEL[card.rank]} of ${suitMeta.label}${enh ? `, ${enh.name}` : ''}"
@@ -1633,6 +1717,16 @@ export class Renderer {
      ======================================================================== */
   _bindDelegatedEvents() {
     const handleClick = (e) => {
+      // Suppress click immediately after releasing a Joker drag gesture
+      if (this._suppressNextClick) {
+        this._suppressNextClick = false;
+        return;
+      }
+
+      if (this._isActionTransition) {
+        return;
+      }
+
       // Tap anywhere during scoring animation to fast-forward instantly
       if (this._animState) {
         const muteTap = e.target.closest('[data-action="toggle-mute"]');
@@ -1724,37 +1818,82 @@ export class Renderer {
           }
           break;
         }
-        case 'discard-hand':
-          if (this.ctrl.discardSelected()) {
-            sound.discard();
+        case 'discard-hand': {
+          const st = this.ctrl.state;
+          if (st.screen !== 'PLAYING' || st.discardsLeft <= 0 || st.selectedIds.size === 0) {
+            break;
           }
+          sound.discard();
+          const selectedEls = Array.from(
+            this.gameRoot.querySelectorAll('.hand-fan .playing-card.is-selected')
+          );
+          if (selectedEls.length === 0) {
+            this.ctrl.discardSelected();
+            break;
+          }
+          this._isActionTransition = true;
+          selectedEls.forEach((el, i) => {
+            el.style.setProperty('--discard-delay', `${i * 24}ms`);
+            el.classList.add('is-discarding');
+          });
+          setTimeout(() => {
+            this._isActionTransition = false;
+            this.ctrl.discardSelected();
+          }, 185);
           break;
-        case 'toggle-sort':
+        }
+        case 'toggle-sort': {
           sound.cardSelect();
+          const firstRects = this._captureRects('.hand-fan .playing-card', 'data-card-id');
           this.ctrl.toggleSortMode();
+          this._playFlip('.hand-fan .playing-card', 'data-card-id', firstRects, 210);
           break;
+        }
         case 'select-send-card':
           sound.cardSelect();
           this.ctrl.selectCardToSend(target.dataset.cardId);
           break;
-        case 'confirm-send':
+        case 'confirm-send': {
+          const selId = this.ctrl.state.cardSend?.selectedCardId;
+          if (!selId) break;
           sound.cardSent();
-          this.ctrl.confirmCardSend();
+          const cardEl = this.gameRoot.querySelector(
+            `.send-card-cell[data-card-id="${CSS.escape(selId)}"]`
+          );
+          if (!cardEl) {
+            this.ctrl.confirmCardSend();
+            break;
+          }
+          this._isActionTransition = true;
+          cardEl.classList.add('is-sending-to-rival');
+          setTimeout(() => {
+            this._isActionTransition = false;
+            this.ctrl.confirmCardSend();
+          }, 210);
           break;
+        }
         case 'skip-send':
           sound.cardDeselect();
           this.ctrl.skipCardSend();
           break;
-        case 'buy-joker':
-          if (this.ctrl.buyShopJoker(Number(target.dataset.index))) {
+        case 'buy-joker': {
+          const slotIndex = Number(target.dataset.index);
+          const candidate = this.ctrl.state.shop?.jokers?.[slotIndex]?.joker;
+          if (candidate) this._justBoughtJokerId = candidate.id;
+          if (this.ctrl.buyShopJoker(slotIndex)) {
             sound.shopBuy();
+          } else {
+            this._justBoughtJokerId = null;
           }
           break;
+        }
         case 'move-joker': {
           const idx = Number(target.dataset.index);
           const delta = Number(target.dataset.delta);
+          const firstRects = this._captureRects('.joker-slot.is-filled', 'data-joker-id');
           if (this.ctrl.moveJoker(idx, delta)) {
             sound.cardSelect();
+            this._playFlip('.joker-slot.is-filled', 'data-joker-id', firstRects, 200);
             this.uiModal = { type: 'joker', index: idx + delta };
             this._renderModal(this.ctrl.state);
           }
@@ -1845,6 +1984,7 @@ export class Renderer {
         case 'back-title':
           this._clearAnimTimers();
           this._animState = null;
+          this._isActionTransition = false;
           this.uiModal = null;
           this.ctrl.returnToTitle();
           break;
@@ -1865,5 +2005,127 @@ export class Renderer {
         if (this.ctrl.state.p2p) this.ctrl.state.p2p.roomCode = cleaned;
       }
     });
+  }
+
+  /* ========================================================================
+     DIRECT TOUCH / MOUSE DRAG-TO-REORDER JOKERS (60fps + FLIP settle)
+     ======================================================================== */
+  _bindJokerDrag() {
+    let drag = null;
+
+    const onPointerDown = (e) => {
+      if (this._animState || this._isActionTransition) return;
+      if (this.ctrl.state.jokers.length < 2) return;
+      const slotEl = e.target.closest('.joker-slot.is-filled');
+      if (!slotEl) return;
+
+      const tray = slotEl.closest('.joker-tray');
+      if (!tray) return;
+
+      const filledEls = Array.from(tray.querySelectorAll('.joker-slot.is-filled'));
+      const fromIndex = Number(slotEl.dataset.index);
+      const rects = filledEls.map((el) => el.getBoundingClientRect());
+      const stepX = rects.length >= 2 ? rects[1].left - rects[0].left : rects[0].width + 6;
+
+      drag = {
+        pointerId: e.pointerId,
+        slotEl,
+        filledEls,
+        rects,
+        stepX,
+        fromIndex,
+        hoverIndex: fromIndex,
+        startX: e.clientX,
+        startY: e.clientY,
+        active: false,
+      };
+    };
+
+    const onPointerMove = (e) => {
+      if (!drag || e.pointerId !== drag.pointerId) return;
+      const dx = e.clientX - drag.startX;
+      const dy = e.clientY - drag.startY;
+
+      if (!drag.active) {
+        if (Math.hypot(dx, dy) < 8) return;
+        drag.active = true;
+        this._suppressNextClick = true;
+        drag.slotEl.classList.add('is-dragging');
+        try {
+          drag.slotEl.setPointerCapture(e.pointerId);
+        } catch {}
+        sound.cardSelect();
+      }
+
+      e.preventDefault();
+      const tilt = Math.max(-9, Math.min(9, dx * 0.08));
+      drag.slotEl.style.transform = `translate3d(${dx}px, ${dy * 0.28 - 8}px, 0) rotate(${tilt.toFixed(1)}deg) scale(1.09)`;
+
+      // Compute live target slot by comparing dragged card center against original slot midpoints
+      const draggedCenterX = drag.rects[drag.fromIndex].left + drag.rects[drag.fromIndex].width / 2 + dx;
+      let nextHover = drag.fromIndex;
+      let bestDist = Infinity;
+      for (let i = 0; i < drag.rects.length; i++) {
+        const midX = drag.rects[i].left + drag.rects[i].width / 2;
+        const dist = Math.abs(draggedCenterX - midX);
+        if (dist < bestDist) {
+          bestDist = dist;
+          nextHover = i;
+        }
+      }
+
+      if (nextHover !== drag.hoverIndex) {
+        drag.hoverIndex = nextHover;
+        sound.cardSelect();
+      }
+
+      // Smoothly shift neighboring Jokers out of the way in real time
+      for (let i = 0; i < drag.filledEls.length; i++) {
+        if (i === drag.fromIndex) continue;
+        let shift = 0;
+        if (drag.fromIndex < drag.hoverIndex && i > drag.fromIndex && i <= drag.hoverIndex) {
+          shift = -drag.stepX;
+        } else if (drag.fromIndex > drag.hoverIndex && i >= drag.hoverIndex && i < drag.fromIndex) {
+          shift = drag.stepX;
+        }
+        drag.filledEls[i].classList.add('is-drag-neighbor');
+        drag.filledEls[i].style.transform = shift ? `translate3d(${shift}px, 0, 0)` : '';
+      }
+    };
+
+    const endDrag = (e) => {
+      if (!drag || e.pointerId !== drag.pointerId) return;
+      const d = drag;
+      drag = null;
+
+      if (!d.active) return;
+
+      try {
+        d.slotEl.releasePointerCapture(e.pointerId);
+      } catch {}
+
+      if (d.hoverIndex !== d.fromIndex) {
+        const firstRects = this._captureRects('.joker-slot.is-filled', 'data-joker-id');
+        this.ctrl.reorderJoker(d.fromIndex, d.hoverIndex);
+        this._playFlip('.joker-slot.is-filled', 'data-joker-id', firstRects, 170);
+      } else {
+        d.slotEl.classList.remove('is-dragging');
+        d.slotEl.style.transform = '';
+        for (const el of d.filledEls) {
+          el.classList.remove('is-drag-neighbor');
+          el.style.transform = '';
+        }
+      }
+
+      // Clear click suppression right after the browser's trailing click tick
+      setTimeout(() => {
+        this._suppressNextClick = false;
+      }, 60);
+    };
+
+    this.gameRoot.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointermove', onPointerMove, { passive: false });
+    window.addEventListener('pointerup', endDrag);
+    window.addEventListener('pointercancel', endDrag);
   }
 }

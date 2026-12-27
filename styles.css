@@ -2494,3 +2494,156 @@ button:disabled {
   }
 }
 
+/* ==========================================================================
+   TACTILE CARD & JOKER ANIMATIONS (Deal, Play Launch/Sweep, Discard, Drag)
+   ========================================================================== */
+.joker-slot.is-filled {
+  touch-action: none;
+  animation: jokerIdleSway 3.8s ease-in-out var(--joker-idle-delay, 0s) infinite;
+}
+
+.joker-slot.is-filled:active,
+.joker-slot.is-dragging,
+.joker-slot.is-drag-neighbor,
+.joker-slot.is-scoring-pop,
+.joker-slot.is-jammed {
+  animation: none;
+}
+
+@keyframes jokerIdleSway {
+  0%, 100% { transform: translateY(0) rotate(0deg); }
+  50% { transform: translateY(-2.5px) rotate(1.1deg); }
+}
+
+.joker-slot.is-joker-enter {
+  animation: jokerPopEnter 260ms cubic-bezier(0.22, 1.3, 0.36, 1) both;
+}
+
+@keyframes jokerPopEnter {
+  0% { opacity: 0; transform: translateY(20px) scale(0.72) rotate(-6deg); }
+  100% { opacity: 1; transform: translateY(0) scale(1) rotate(0deg); }
+}
+
+.joker-slot.is-dragging {
+  z-index: 40;
+  border-color: var(--gold) !important;
+  box-shadow: 0 0 0 2.5px var(--gold), 0 16px 32px rgba(0, 0, 0, 0.72);
+  transition: none !important;
+  cursor: grabbing;
+}
+
+.joker-slot.is-drag-neighbor {
+  transition: transform 155ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Newly drawn cards deal smoothly in from the deck on the right */
+.playing-card.is-dealing {
+  animation: cardDealIn 230ms cubic-bezier(0.22, 1, 0.36, 1) var(--deal-delay, 0ms) both;
+}
+
+@keyframes cardDealIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(92px, -22px, 0) rotate(14deg) scale(0.84);
+  }
+  100% {
+    opacity: 1;
+    transform: var(--base-transform, translateY(0) rotate(0deg));
+  }
+}
+
+/* Discarded cards sweep cleanly off to the right */
+.playing-card.is-discarding {
+  pointer-events: none;
+  animation: cardDiscardSweep 180ms cubic-bezier(0.4, 0, 1, 1) var(--discard-delay, 0ms) forwards;
+}
+
+@keyframes cardDiscardSweep {
+  0% {
+    opacity: 1;
+    transform: translateY(-24px) scale(1.04);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(135px, 16px, 0) rotate(22deg) scale(0.86);
+  }
+}
+
+/* Played cards launch upward onto the scoring stage one-by-one */
+.stage-card {
+  animation: stageCardLaunch 200ms cubic-bezier(0.22, 1, 0.36, 1) var(--stage-delay, 0ms) both;
+}
+
+@keyframes stageCardLaunch {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 62px, 0) rotate(-6deg) scale(0.88);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) rotate(0deg) scale(1);
+  }
+}
+
+.stage-card.is-nonscoring {
+  animation: stageCardLaunchDim 200ms cubic-bezier(0.22, 1, 0.36, 1) var(--stage-delay, 0ms) both;
+}
+
+@keyframes stageCardLaunchDim {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 62px, 0) scale(0.86);
+  }
+  100% {
+    opacity: 0.48;
+    transform: translate3d(0, 0, 0) scale(0.92);
+  }
+}
+
+/* Played cards sweep right into the discard pile after score slam */
+.stage-cards-row.is-sweeping-out {
+  animation: stageSweepOut 165ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+@keyframes stageSweepOut {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(150px, -18px, 0) rotate(12deg) scale(0.88);
+  }
+}
+
+/* Card Send (1 of 10) tosses the chosen card up toward the Rival Bar */
+.send-card-cell.is-sending-to-rival {
+  z-index: 30;
+  pointer-events: none;
+  animation: sendCardLaunch 210ms cubic-bezier(0.32, 0, 0.67, 0) forwards;
+}
+
+@keyframes sendCardLaunch {
+  0% {
+    opacity: 1;
+    transform: translateY(-6px) scale(1.04);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -240px, 0) rotate(-14deg) scale(0.65);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .joker-slot.is-filled,
+  .playing-card.is-dealing,
+  .playing-card.is-discarding,
+  .stage-card,
+  .stage-cards-row.is-sweeping-out,
+  .send-card-cell.is-sending-to-rival,
+  .is-big-shake {
+    animation: none !important;
+  }
+}
+
+
