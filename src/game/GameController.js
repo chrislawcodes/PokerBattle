@@ -581,7 +581,13 @@ export class GameController {
     } else if (this.state.selectedIds.size < MAX_SELECT) {
       this.state.selectedIds.add(cardId);
     }
-    this._notify();
+    this._notify({ selectionOnly: true });
+  }
+
+  clearSelectedCards() {
+    if (this.state.screen !== 'PLAYING' || this.state.selectedIds.size === 0) return;
+    this.state.selectedIds.clear();
+    this._notify({ selectionOnly: true });
   }
 
   /** Returns live poker hand preview for currently selected cards. */
@@ -835,7 +841,7 @@ export class GameController {
     if (this.state.screen !== 'CARD_SEND' || !this.state.cardSend) return;
     this.state.cardSend.selectedCardId =
       this.state.cardSend.selectedCardId === cardId ? null : cardId;
-    this._notify();
+    this._notify({ selectionOnly: true });
   }
 
   confirmCardSend() {

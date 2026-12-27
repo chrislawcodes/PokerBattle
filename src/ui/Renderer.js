@@ -98,7 +98,7 @@ export class Renderer {
     });
   }
 
-  _startScoringAnimation(breakdown) {
+  _startScoringAnimation(breakdown, sourceRects = null) {
     this._clearAnimTimers();
     if (!breakdown) {
       this.ctrl.finishScoringAnimation();
@@ -117,13 +117,17 @@ export class Renderer {
       activePopKind: 'chips',
       slammed: false,
       sweeping: false,
+      fromFlip: Boolean(sourceRects && sourceRects.size > 0),
       isBig:
         breakdown.totalScore >= Math.max(250, this.ctrl.state.targetScore * 0.35) ||
         breakdown.totalScore >= 1000,
     };
 
-    // Initial stage render (launches played cards upward onto the felt)
+    // Initial stage render (launches played cards directly from their hand positions!)
     this.render(this.ctrl.state);
+    if (sourceRects && sourceRects.size > 0) {
+      this._playFlip('.stage-card', 'data-card-id', sourceRects, 230);
+    }
 
     // Keep total animation snappy (~0.55s–0.85s max) so 2P race speed stays crisp
     const stepMs = Math.max(65, Math.min(125, Math.floor(580 / Math.max(1, events.length))));
@@ -274,6 +278,82 @@ export class Renderer {
     });
   }
 
+  _patchSelectionDom(state) {
+    if (state.screen === 'PLAYING' && !this._animState) {
+      const fan = this.gameRoot.querySelector('.hand-fan');
+      if (!fan) return false;
+
+      // Toggle selection in-place on existing card DOM nodes so CSS spring raise/lower runs!
+      fan.querySelectorAll('.playing-card').forEach((el) => {
+        const cid = el.dataset.cardId;
+        const selected = state.selectedIds.has(cid);
+        el.classList.remove('is-dealing');
+        el.classList.toggle('is-selected', selected);
+        el.setAttribute('aria-pressed', String(selected));
+      });
+
+      // Patch live poker hand preview in .formula-bar
+      const existingFormula = this.gameRoot.querySelector('.formula-bar');
+      if (existingFormula) {
+        const preview = this.ctrl.getSelectedPreview();
+        const tpl = document.createElement('template');
+        tpl.innerHTML = this._renderFormulaBar(state, preview).trim();
+        if (tpl.content.firstElementChild) {
+          existingFormula.replaceWith(tpl.content.firstElementChild);
+        }
+      }
+
+      // Patch hand count / Clear button row
+      const selCount = state.selectedIds.size;
+      const metaRow = this.gameRoot.querySelector('.hand-meta-row');
+      if (metaRow) {
+        metaRow.innerHTML = `
+          <span>Tap cards to select (<span class="hand-select-count">${selCount}/${MAX_SELECT}</span>)</span>
+          ${
+            selCount > 0
+              ? `<button id="btn-clear-sel" class="clear-sel-btn" data-action="clear-selection">Clear</button>`
+              : `<span>${state.hand.length} in hand</span>`
+          }
+        `;
+      }
+
+      // Patch Play Hand and Discard buttons
+      const playBtn = this.gameRoot.querySelector('#btn-play-hand');
+      if (playBtn) {
+        playBtn.disabled = selCount === 0 || state.handsLeft <= 0;
+        const sub = playBtn.querySelector('.btn-sub-label');
+        if (sub) sub.textContent = selCount > 0 ? `${selCount} card${selCount > 1 ? 's' : ''}` : 'Select 1–5';
+      }
+
+      const discardBtn = this.gameRoot.querySelector('#btn-discard');
+      if (discardBtn) {
+        discardBtn.disabled = selCount === 0 || state.discardsLeft <= 0;
+      }
+
+      return true;
+    }
+
+    if (state.screen === 'CARD_SEND' && state.cardSend) {
+      const grid = this.gameRoot.querySelector('.card-send-grid');
+      if (!grid) return false;
+      const selId = state.cardSend.selectedCardId;
+      grid.querySelectorAll('.send-card-cell').forEach((el) => {
+        const isSel = el.dataset.cardId === selId;
+        el.classList.toggle('is-selected', isSel);
+        el.setAttribute('aria-selected', String(isSel));
+      });
+      const confirmBtn = this.gameRoot.querySelector('#btn-confirm-send');
+      if (confirmBtn) {
+        const chosen = state.cardSend.cards.find((c) => c.id === selId) || null;
+        confirmBtn.disabled = !chosen;
+        confirmBtn.textContent = chosen ? `Send ${formatCardShort(chosen)} → Rival` : 'Tap 1 Card';
+      }
+      return true;
+    }
+
+    return false;
+  }
+
   render(state, meta = {}) {
     // Auto-clear transient toast after 3.2s + play incoming event SFX
     const newestAlert = state.alerts[0] || null;
@@ -325,6 +405,12 @@ export class Renderer {
           return;
         }
       }
+    }
+
+    // Fast-path: card select/deselect patches existing card nodes in place so CSS spring
+    // raise/lower transitions actually animate smoothly instead of rebuilding innerHTML.
+    if (meta.selectionOnly && this._patchSelectionDom(state)) {
+      return;
     }
 
     // Identify newly dealt cards for staggered deal-in animation
@@ -838,7 +924,7 @@ export class Renderer {
               const isScoring = bd.scoringIds && bd.scoringIds.has(card.id);
               return `
                 <div
-                  class="playing-card stage-card suit-${card.suit} ${enh ? `enh-${enh.id}` : ''} ${isScoring ? '' : 'is-nonscoring'}"
+                  class="playing-card stage-card suit-${card.suit} ${enh ? `enh-${enh.id}` : ''} ${isScoring ? '' : 'is-nonscoring'} ${anim.fromFlip ? 'is-flip-launch' : ''}"
                   style="--stage-delay:${i * 36}ms;"
                   data-card-id="${escapeHtml(card.id)}"
                 >
@@ -1909,13 +1995,13 @@ export class Renderer {
         }
         case 'clear-selection':
           sound.cardDeselect();
-          this.ctrl.state.selectedIds.clear();
-          this.render(this.ctrl.state);
+          this.ctrl.clearSelectedCards();
           break;
         case 'play-hand': {
+          const sourceRects = this._captureRects('.hand-fan .playing-card.is-selected', 'data-card-id');
           const bd = this.ctrl.playSelectedHand({ deferTransition: true });
           if (bd) {
-            this._startScoringAnimation(bd);
+            this._startScoringAnimation(bd, sourceRects);
           }
           break;
         }
