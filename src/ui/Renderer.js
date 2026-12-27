@@ -768,10 +768,8 @@ export class Renderer {
               ${this._renderJokerSlots(state)}
             </div>
 
-            ${anim ? this._renderScoringStage(anim) : ''}
-
-            <!-- Hand of Cards -->
-            <div class="hand-zone ${anim ? 'is-dimmed' : ''}" aria-label="Your Hand">
+            <!-- Hand of Cards (+ Scoring Stage Overlay) -->
+            <div class="hand-zone" aria-label="Your Hand">
               <div class="hand-meta-row">
                 <span>Tap cards to select (<span class="hand-select-count">${selCount}/${MAX_SELECT}</span>)</span>
                 ${
@@ -780,11 +778,12 @@ export class Renderer {
                     : `<span>${state.hand.length} in hand</span>`
                 }
               </div>
-              <div class="hand-fan">
+              <div class="hand-fan ${anim ? 'is-dimmed' : ''}">
                 ${state.hand
                   .map((card, idx) => this._renderHandCard(card, idx, state, cursedSuits))
                   .join('')}
               </div>
+              ${anim ? this._renderScoringStage(anim) : ''}
             </div>
 
             <!-- Bottom Action Bar -->
@@ -995,23 +994,23 @@ export class Renderer {
     const total = state.hand.length;
     const mid = (total - 1) / 2;
     const offset = idx - mid;
-    const rot = (offset * 1.45).toFixed(1);
-    const archY = Math.round(Math.abs(offset) * Math.abs(offset) * 0.85);
-    const baseTransform = `translateY(${archY}px) rotate(${rot}deg)`;
+    const rot = (offset * 1.35).toFixed(1);
+    const archY = Math.round(Math.abs(offset) * Math.abs(offset) * 0.75);
+    const fanTransform = `translateY(${archY}px) rotate(${rot}deg)`;
     const dealOrder = this._freshCardStagger.has(card.id)
       ? this._freshCardStagger.get(card.id)
       : -1;
     const dealClass = dealOrder >= 0 ? 'is-dealing' : '';
-    const dealStyle =
+    const cardStyle =
       dealOrder >= 0
-        ? `--base-transform:${baseTransform}; --deal-delay:${dealOrder * 34}ms;`
-        : `--base-transform:${baseTransform};`;
+        ? `--fan-transform:${fanTransform}; --deal-delay:${dealOrder * 32}ms; z-index:${idx + 1};`
+        : `--fan-transform:${fanTransform}; z-index:${idx + 1};`;
 
     if (isFaceDown) {
       return `
         <button
           class="playing-card is-facedown ${isSelected ? 'is-selected' : ''} ${dealClass}"
-          style="transform:${baseTransform}; z-index:${idx + 1}; ${dealStyle}"
+          style="${cardStyle}"
           data-action="toggle-card"
           data-card-id="${escapeHtml(card.id)}"
           aria-label="Face-down card"
@@ -1029,7 +1028,7 @@ export class Renderer {
     return `
       <button
         class="playing-card suit-${card.suit} ${enh ? `enh-${enh.id}` : ''} ${isSelected ? 'is-selected' : ''} ${isCursed ? 'is-cursed-suit' : ''} ${dealClass}"
-        style="transform:${baseTransform}; z-index:${idx + 1}; ${dealStyle}"
+        style="${cardStyle}"
         data-action="toggle-card"
         data-card-id="${escapeHtml(card.id)}"
         aria-label="${RANK_LABEL[card.rank]} of ${suitMeta.label}${enh ? `, ${enh.name}` : ''}"
